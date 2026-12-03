@@ -180,6 +180,19 @@ await say("self", "#sessions");
 await until(() => selfSent.at(-1)?.includes(`#${id} (`), "the #sessions answer");
 ok("owner notes and #sessions work from the self chat");
 
+{
+  // Many apps give up on a tool call after 60 seconds. The reply must not vanish with it.
+  let progress = 0;
+  const gaveUp = client.callTool({ name: "wait_for_instinct", arguments: { wait_minutes: 1 } }, undefined, { timeout: 1200, onprogress: () => progress++ });
+  await sleep(700);
+  await say("instinct", `#${id} Reply while the app gives up`);
+  await assert.rejects(gaveUp, /timed out/i);
+  await sleep(1500);
+  assert(progress > 0, "waits should report progress");
+  assert((await call("check_inbox")).text.includes("Reply while the app gives up"));
+  ok("a reply isn't lost when the app gives up on a waiting tool");
+}
+
 const waiting = call("wait_for_instinct", { wait_minutes: 1 });
 await sleep(300);
 await say("self", `#${id} stop`);

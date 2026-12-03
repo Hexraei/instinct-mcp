@@ -7,6 +7,8 @@
 //   instinct-bridge                              run it yourself (optional)
 //   instinct-bridge simulate                     type fake messages into a dry-run bridge
 //   instinct-bridge pause | unpause              stop or resume ALL outgoing messages
+//   instinct-bridge stop                         stop the background bridge
+//   instinct-bridge doctor                       check the setup
 
 import "./lib/quiet.js"; // first: keeps encryption keys out of all output
 import crypto from "node:crypto";
@@ -15,7 +17,7 @@ import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  AUTH_DIR, DRY_RUN, HOME_DIR, PORT, REPORT_KINDS, files, ensureHome, getToken, instinctNumber, makeLog, modeLabel,
+  AUTH_DIR, DRY_RUN, HOME_DIR, PORT, REPORT_KINDS, VERSION, files, ensureHome, getToken, instinctNumber, makeLog, modeLabel,
   projectConfig, saveGlobalConfig,
 } from "./lib/config.js";
 import { createAudit } from "./lib/audit.js";
@@ -342,7 +344,8 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
         clearTimeout(quietTimer);
         clearTimeout(hard);
         for (const id of sources) waiters.get(id)?.delete(onEvent);
-        resolve({ reason, ...inbox(session, true, includeClosed) });
+        // Nobody is listening any more after an abort, so leave the messages unread
+        resolve({ reason, ...inbox(session, reason !== "aborted", includeClosed) });
       };
       const onEvent = (evt) => {
         if (evt.stop) return finish("stop");
@@ -420,7 +423,12 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
       const q = Object.fromEntries(url.searchParams);
       const route = `${req.method} ${url.pathname}`;
 
-      if (route === "GET /health") return reply(200, { ok: true, mode, whatsapp: wa.isConnected(), pid: process.pid, pause: pause.get(), queue: queue.stats() });
+      if (route === "GET /health") return reply(200, { ok: true, version: VERSION, mode, whatsapp: wa.isConnected(), pid: process.pid, pause: pause.get(), queue: queue.stats() });
+      if (route === "POST /shutdown") {
+        reply(200, { ok: true });
+        log("Stopping, as asked.");
+        return setTimeout(() => process.emit("SIGTERM"), 100);
+      }
       if (route === "GET /report") {
         const item = queue.get(q.id);
         if (!item) throw new HttpError(404, "Unknown report");
@@ -471,6 +479,8 @@ async function main() {
   instinct-bridge simulate                     type fake messages into a dry-run bridge
   instinct-bridge pause                        stop ALL outgoing messages (also: #pause in your own chat)
   instinct-bridge unpause                      send again (also: #unpause)
+  instinct-bridge stop                         stop the background bridge
+  instinct-bridge doctor                       check the setup
 
 Set INSTINCT_DRY_RUN=1 to run without WhatsApp: messages go to ${files.dryLog}`);
     return;
@@ -490,6 +500,12 @@ Set INSTINCT_DRY_RUN=1 to run without WhatsApp: messages go to ${files.dryLog}`)
     process.exit(0);
   }
 
+  if (args[0] === "doctor") {
+    const { doctor } = await import("./lib/doctor.js");
+    process.exitCode = (await doctor()) ? 0 : 1;
+    return;
+  }
+
   ensureHome();
 
   if (args[0] === "login") return login(args);
@@ -501,6 +517,17 @@ Set INSTINCT_DRY_RUN=1 to run without WhatsApp: messages go to ${files.dryLog}`)
     else pause.clear();
     console.log(`${DRY_RUN ? "Dry run" : "Live"}: ${args[0] === "pause" ? "paused. Nothing is sent until you unpause." : "sending is allowed again."}`);
     return;
+  }
+
+  if (args[0] === "stop") {
+    const { api, bridgeIfRunning } = await import("./lib/client.js");
+    const running = await bridgeIfRunning();
+    if (!running) return console.log("No bridge is running.");
+    await api("POST", "/shutdown").catch((e) => {
+      if (e.status !== 404) throw e;
+      process.kill(running.pid); // versions before 0.3.0 don't have /shutdown
+    });
+    return console.log(`Stopped the ${running.mode === "dry-run" ? "dry-run" : "live"} bridge (process ${running.pid}). Waiting messages are kept.`);
   }
 
   if (args[0]) {
@@ -583,7 +610,7 @@ async function serve() {
     throw e;
   });
   server.listen(PORT, "127.0.0.1", async () => {
-    log(`===== ${modeLabel(wa.mode)} =====`);
+    log(`===== instinct-mcp ${VERSION}: ${modeLabel(wa.mode)} =====`);
     log(`Listening on 127.0.0.1:${PORT}`);
     const { breaker } = pause.get();
     if (breaker?.offline) {

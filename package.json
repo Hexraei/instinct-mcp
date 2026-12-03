@@ -1,11 +1,12 @@
 {
   "name": "instinct-mcp",
-  "version": "0.2.0",
-  "description": "Let local AI coding agents report to Instinct over WhatsApp and get its reviews, with per-session routing and an overnight runner",
+  "version": "0.3.0",
+  "mcpName": "io.github.Hexraei/instinct-mcp",
+  "description": "Let local AI coding agents report to Instinct over WhatsApp and get its review, with guardrails (beta, unofficial)",
   "scripts": {
     "login": "node index.js login",
     "start": "node index.js",
-    "test": "node test/run.mjs && node test/sending.mjs && node test/connection.mjs && node test/guardrails.mjs"
+    "test": "node test/all.mjs"
   },
   "keywords": [
     "mcp",
@@ -43,8 +44,16 @@
     "index.js",
     "bridge.js",
     "overnight.js",
-    "lib/",
+    "lib/*.js",
     "README.md",
+    "CHANGELOG.md",
     "LICENSE"
-  ]
+  ],
+  "bugs": {
+    "url": "https://github.com/Hexraei/instinct-mcp/issues"
+  },
+  "devDependencies": {
+    "ajv": "^8.20.0",
+    "ajv-formats": "^3.0.1"
+  }
 }
