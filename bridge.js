@@ -6,6 +6,7 @@
 //   instinct-bridge login --number 14155550123   link WhatsApp and save Instinct's number
 //   instinct-bridge                              run it yourself (optional)
 //   instinct-bridge simulate                     type fake messages into a dry-run bridge
+//   instinct-bridge pause | unpause              stop or resume ALL outgoing messages
 
 import "./lib/quiet.js"; // first: keeps encryption keys out of all output
 import http from "node:http";
@@ -16,11 +17,15 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   AUTH_DIR, DRY_RUN, PORT, files, ensureHome, getToken, instinctNumber, makeLog, modeLabel, saveGlobalConfig,
 } from "./lib/config.js";
+import { loadLimits } from "./lib/limits.js";
+import { createPause } from "./lib/pause.js";
+import { QueueFullError, createQueue } from "./lib/queue.js";
 import { prepareOutgoing } from "./lib/redact.js";
 import { LABELS, findSession, formatOutgoing } from "./lib/router.js";
 import { createStore } from "./lib/store.js";
 
 const log = makeLog("instinct-bridge");
+const MAX_NOTICE_CHARS = 400;
 
 class HttpError extends Error {
   constructor(status, message, retryAfter) {
@@ -30,13 +35,20 @@ class HttpError extends Error {
   }
 }
 
-export function createBridge({ wa, store, token, limits = {} }) {
-  const maxPerHour = limits.maxPerHour ?? (Number(process.env.INSTINCT_MAX_PER_HOUR) || 20);
-  const minGapSec = limits.minGapSec ?? Number(process.env.INSTINCT_MIN_GAP_SECONDS ?? 60);
-  const quietSecDefault = limits.quietSec ?? (Number(process.env.INSTINCT_QUIET_SECONDS) || 10);
+export function createBridge({ wa, store, token, limits: overrides = {}, queueFile = null, pause = createPause(null) }) {
+  const limits = { ...loadLimits(process.env, log), ...overrides };
+  const quietSecDefault = limits.quietSec;
   const mode = wa.mode === "dry-run" ? "dry-run" : "live";
-  const sentTimes = [];
   const waiters = new Map(); // sessionId -> Set<fn>
+  const noticeTimes = [];
+  const queue = createQueue({
+    file: queueFile, wa, limits, pause, log,
+    onFinished(item) {
+      if (item.to !== "instinct") return;
+      if (item.status === "sent") store.indexSent(item.waId, item.session); // the id may differ from the planned one
+      else notify(item.session, { problem: true });
+    },
+  });
   let lastUntagged = null; // kept in memory only, for the "#id last" command
 
   const getSession = (id) => {
@@ -50,7 +62,20 @@ export function createBridge({ wa, store, token, limits = {} }) {
     notify(session, m);
     return m;
   };
-  const noteToSelf = (text) => wa.sendToSelf(`instinct-mcp: ${text}`).catch(() => {});
+  // Short notes to the owner's own chat. Too many in an hour are dropped, not queued:
+  // an old "sent to #x" is worthless later.
+  function noteToSelf(text, kind = "note") {
+    const now = Date.now();
+    while (noticeTimes.length && now - noticeTimes[0] > 3_600_000) noticeTimes.shift();
+    if (kind === "note" && noticeTimes.length >= limits.maxNoticesPerHour) return log("Too many notes to the owner this hour, dropped one.");
+    noticeTimes.push(now);
+    const full = `instinct-mcp: ${text}`;
+    try {
+      queue.add({ to: "self", kind, text: full.length > MAX_NOTICE_CHARS ? `${full.slice(0, MAX_NOTICE_CHARS - 3)}...` : full });
+    } catch (e) {
+      log("Couldn't queue a note to the owner:", e.message);
+    }
+  }
 
   // Messages arriving on WhatsApp
   async function handleIncoming(evt) {
@@ -66,6 +91,11 @@ export function createBridge({ wa, store, token, limits = {} }) {
 
   // Commands you type in WhatsApp's "Message yourself" chat
   async function handleOwnerCommand(t) {
+    if (/^#pause$/i.test(t)) {
+      pause.pause(); // no confirmation: paused means nothing goes out, not even that
+      return log("Paused by the owner. Nothing is sent until #unpause.");
+    }
+    if (/^#unpause$/i.test(t)) return unpause();
     if (/^#sessions$/i.test(t)) {
       const active = Object.values(store.state.sessions).filter((s) => s.status === "active");
       return noteToSelf(active.length
@@ -103,6 +133,14 @@ export function createBridge({ wa, store, token, limits = {} }) {
   }
   wa.onMessage((evt) => handleIncoming(evt).catch((e) => log("Incoming message error:", e.message)));
 
+  function unpause() {
+    if (!pause.get().paused) return noteToSelf("sending wasn't paused");
+    pause.clear();
+    log("Unpaused.");
+    const { waiting } = queue.stats();
+    noteToSelf(`sending again${waiting ? `, ${waiting} waiting` : ""}`);
+  }
+
   // API actions
   function openSession({ cwd, project, sessionId, fresh }) {
     if (sessionId && store.state.sessions[sessionId]) return store.state.sessions[sessionId];
@@ -120,24 +158,32 @@ export function createBridge({ wa, store, token, limits = {} }) {
     const clean = prepareOutgoing(body, maxChars);
     if (!clean) throw new HttpError(400, "Nothing to send");
 
-    const now = Date.now();
-    while (sentTimes.length && now - sentTimes[0] > 3_600_000) sentTimes.shift();
-    if (sentTimes.length >= maxPerHour) {
-      throw new HttpError(429, `Hourly limit of ${maxPerHour} WhatsApp messages reached`, Math.ceil((sentTimes[0] + 3_600_000 - now) / 1000));
-    }
-    const gap = now - s.lastSentAt;
-    if (kind !== "done" && kind !== "notice" && gap < minGapSec * 1000) {
-      throw new HttpError(429, "Reports from one session are rate limited", Math.ceil((minGapSec * 1000 - gap) / 1000));
-    }
-
     const text = formatOutgoing(s.id, s.project, kind, clean);
-    const waId = await wa.send(text);
-    sentTimes.push(now);
-    s.lastSentAt = now;
-    if (kind === "done") s.status = "done";
-    store.indexSent(waId, s.id);
-    store.addMessage({ session: s.id, from: "claude", text, via: kind });
-    return { sent: text, mode };
+    let added;
+    try {
+      added = queue.add({ to: "instinct", kind, session: s.id, text });
+    } catch (e) {
+      if (e instanceof QueueFullError) throw new HttpError(429, `${e.message}, so this report was not accepted`);
+      throw e;
+    }
+    const { item, duplicate } = added;
+    if (!duplicate) {
+      if (kind === "done") s.status = "done";
+      store.indexSent(item.waId, s.id);
+      store.addMessage({ session: s.id, from: "claude", text, via: kind });
+    }
+    await queue.settled(item, 300);
+    return { id: item.id, mode, duplicate, ...queue.describe(item) };
+  }
+
+  // Reports of these sessions that never arrived, each told to the AI once
+  function problems(sessionIds, mark) {
+    const items = queue.find((i) => ["failed", "uncertain"].includes(i.status) && i.to === "instinct" && sessionIds.includes(i.session) && !i.told);
+    if (mark && items.length) {
+      for (const i of items) i.told = true;
+      queue.save();
+    }
+    return items.map((i) => ({ kind: i.kind, status: i.status, error: i.error, session: i.session }));
   }
 
   // With includeClosed, also covers this folder's finished sessions, so a reply that
@@ -151,9 +197,10 @@ export function createBridge({ wa, store, token, limits = {} }) {
 
   function inbox(sessionId, mark = true, includeClosed = false) {
     const s = getSession(sessionId);
-    const messages = inboxSources(s, includeClosed).flatMap((id) => store.unread(id)).sort((a, b) => a.seq - b.seq);
+    const sources = inboxSources(s, includeClosed);
+    const messages = sources.flatMap((id) => store.unread(id)).sort((a, b) => a.seq - b.seq);
     if (mark) for (const m of messages) store.markRead(m.session, m.seq);
-    return { messages, stopRequested: s.stopRequested, status: s.status };
+    return { messages, problems: problems(sources, mark), stopRequested: s.stopRequested, status: s.status, pause: pause.get() };
   }
 
   // Waits until Instinct (or you) replies and then goes quiet, or a stop is requested, or time runs out.
@@ -172,6 +219,7 @@ export function createBridge({ wa, store, token, limits = {} }) {
       };
       const onEvent = (evt) => {
         if (evt.stop) return finish("stop");
+        if (evt.problem) return finish("problem");
         clearTimeout(quietTimer);
         quietTimer = setTimeout(() => finish("quiet"), quietMs);
       };
@@ -182,6 +230,7 @@ export function createBridge({ wa, store, token, limits = {} }) {
       }
       signal?.addEventListener("abort", () => finish("aborted"));
       if (s.stopRequested) return finish("stop");
+      if (problems(sources, false).length) return finish("problem");
       if (sources.some((id) => store.unread(id).length)) onEvent({});
     });
   }
@@ -225,7 +274,12 @@ export function createBridge({ wa, store, token, limits = {} }) {
       const q = Object.fromEntries(url.searchParams);
       const route = `${req.method} ${url.pathname}`;
 
-      if (route === "GET /health") return reply(200, { ok: true, mode, whatsapp: wa.isConnected(), pid: process.pid });
+      if (route === "GET /health") return reply(200, { ok: true, mode, whatsapp: wa.isConnected(), pid: process.pid, pause: pause.get(), queue: queue.stats() });
+      if (route === "GET /report") {
+        const item = queue.get(q.id);
+        if (!item) throw new HttpError(404, "Unknown report");
+        return reply(200, { id: item.id, mode, ...queue.describe(item) });
+      }
       if (route === "POST /session") return reply(200, openSession(body));
       if (route === "GET /session") return reply(200, getSession(q.id));
       if (route === "POST /send") return reply(200, await send(body));
@@ -249,7 +303,7 @@ export function createBridge({ wa, store, token, limits = {} }) {
     }
   });
 
-  return { server, handleIncoming, send, inbox, wait, openSession };
+  return { server, handleIncoming, send, inbox, wait, openSession, queue, pause };
 }
 
 function portInUse(port) {
@@ -269,6 +323,8 @@ async function main() {
   instinct-bridge login --number 14155550123   link WhatsApp and save Instinct's number
   instinct-bridge                              run the bridge (the MCP server starts it for you)
   instinct-bridge simulate                     type fake messages into a dry-run bridge
+  instinct-bridge pause                        stop ALL outgoing messages (also: #pause in your own chat)
+  instinct-bridge unpause                      send again (also: #unpause)
 
 Set INSTINCT_DRY_RUN=1 to run without WhatsApp: messages go to ${files.dryLog}`);
     return;
@@ -290,31 +346,20 @@ Set INSTINCT_DRY_RUN=1 to run without WhatsApp: messages go to ${files.dryLog}`)
 
   ensureHome();
 
-  if (args[0] === "login") {
-    if (DRY_RUN) {
-      console.error("INSTINCT_DRY_RUN is on, and a dry run never connects to WhatsApp. Unset it to log in.");
-      process.exit(1);
-    }
-    const i = args.indexOf("--number");
-    const number = i >= 0 ? String(args[i + 1] || "").replace(/\D/g, "") : "";
-    if (number) saveGlobalConfig({ instinctNumber: number });
-    if (!instinctNumber()) {
-      console.error("Add Instinct's WhatsApp number: instinct-mcp login --number 14155550123");
-      process.exit(1);
-    }
-    if (await portInUse(PORT)) {
-      console.error("The bridge is running. Close your AI apps (or stop the bridge) before logging in again.");
-      process.exit(1);
-    }
-    const { createWhatsApp } = await import("./lib/whatsapp.js");
-    const wa = createWhatsApp({ authDir: AUTH_DIR, instinctNumber: instinctNumber(), loginMode: true, log });
-    await wa.connect();
-    await wa.ready;
-    console.error(`\nLinked. Instinct's number: +${instinctNumber()}\nSession saved in ${AUTH_DIR}\n`);
-    console.error("Last step: send Instinct this once in WhatsApp:");
-    console.error('  "When a message starts with [DEV #something], always start your reply with that same #something tag."\n');
-    setTimeout(() => process.exit(0), 3000);
+  if (args[0] === "login") return login(args);
+
+  if (args[0] === "pause" || args[0] === "unpause") {
+    // Works on the file, so it also works when the bridge is stuck or not running
+    const pause = createPause(files.pause);
+    if (args[0] === "pause") pause.pause();
+    else pause.clear();
+    console.log(`${DRY_RUN ? "Dry run" : "Live"}: ${args[0] === "pause" ? "paused. Nothing is sent until you unpause." : "sending is allowed again."}`);
     return;
+  }
+
+  if (args[0]) {
+    console.error(`Unknown command "${args[0]}". Run instinct-bridge --help.`);
+    process.exit(1);
   }
 
   if (!DRY_RUN && !instinctNumber()) {
@@ -322,13 +367,43 @@ Set INSTINCT_DRY_RUN=1 to run without WhatsApp: messages go to ${files.dryLog}`)
     process.exit(1);
   }
 
+  await serve();
+}
+
+async function login(args) {
+  if (DRY_RUN) {
+    console.error("INSTINCT_DRY_RUN is on, and a dry run never connects to WhatsApp. Unset it to log in.");
+    process.exit(1);
+  }
+  const i = args.indexOf("--number");
+  const number = i >= 0 ? String(args[i + 1] || "").replace(/\D/g, "") : "";
+  if (number) saveGlobalConfig({ instinctNumber: number });
+  if (!instinctNumber()) {
+    console.error("Add Instinct's WhatsApp number: instinct-mcp login --number 14155550123");
+    process.exit(1);
+  }
+  if (await portInUse(PORT)) {
+    console.error("The bridge is running. Close your AI apps (or stop the bridge) before logging in again.");
+    process.exit(1);
+  }
+  const { createWhatsApp } = await import("./lib/whatsapp.js");
+  const wa = createWhatsApp({ authDir: AUTH_DIR, instinctNumber: instinctNumber(), loginMode: true, log });
+  await wa.connect();
+  await wa.ready;
+  console.error(`\nLinked. Instinct's number: +${instinctNumber()}\nSession saved in ${AUTH_DIR}\n`);
+  console.error("Last step: send Instinct this once in WhatsApp:");
+  console.error('  "When a message starts with [DEV #something], always start your reply with that same #something tag."\n');
+  setTimeout(() => process.exit(0), 3000);
+}
+
+async function serve() {
   const token = getToken();
   const store = createStore(files.state);
   // A dry run never even loads the WhatsApp library
   const wa = DRY_RUN
     ? (await import("./lib/dryrun.js")).createDryRun({ logFile: files.dryLog, log })
     : (await import("./lib/whatsapp.js")).createWhatsApp({ authDir: AUTH_DIR, instinctNumber: instinctNumber(), log });
-  const { server } = createBridge({ wa, store, token });
+  const { server, queue } = createBridge({ wa, store, token, queueFile: files.queue, pause: createPause(files.pause) });
 
   server.on("error", (e) => {
     if (e.code === "EADDRINUSE") {
@@ -344,6 +419,7 @@ Set INSTINCT_DRY_RUN=1 to run without WhatsApp: messages go to ${files.dryLog}`)
   });
 
   const stop = () => {
+    queue.close();
     store.flush();
     process.exit(0);
   };

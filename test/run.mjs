@@ -1,17 +1,10 @@
 // End-to-end tests with a fake WhatsApp. Run: npm test
+import { finish, ok, root, sleep, tmp, until } from "./helper.mjs";
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
-
-const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "instinct-test-"));
-process.env.INSTINCT_HOME = path.join(tmp, "home");
-process.env.INSTINCT_BRIDGE_PORT = String(40000 + Math.floor(Math.random() * 20000));
-process.env.INSTINCT_NUMBER = "14155550123";
-process.env.INSTINCT_DRY_RUN = "1"; // nothing in this file may ever reach real WhatsApp
 
 const { getToken, projectConfig } = await import("../lib/config.js");
 const { redact } = await import("../lib/redact.js");
@@ -20,10 +13,6 @@ const { createBridge } = await import("../bridge.js");
 const { api } = await import("../lib/client.js");
 const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
 const { StdioClientTransport } = await import("@modelcontextprotocol/sdk/client/stdio.js");
-
-let passed = 0;
-const ok = (name) => (passed++, console.log("  ok", name));
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- redaction
 {
@@ -101,7 +90,7 @@ const wa = {
   mode: "dry-run",
   isConnected: () => true,
   onMessage: (cb) => (incoming = cb),
-  send: async (t) => (sent.push(t), `WA${sent.length}`),
+  send: async (t) => (sent.push(t), `WA${sent.length}`), // its own ids, unlike the planned ones
   sendToSelf: async (t) => (selfSent.push(t), `SELF${selfSent.length}`),
 };
 const store = createStore(path.join(tmp, "state.json"));
@@ -187,7 +176,7 @@ ok("owner can forward an untagged reply with #id last");
 await say("self", `#${id} also update the README`);
 assert((await call("check_inbox")).text.includes("Owner (via WhatsApp)"));
 await say("self", "#sessions");
-assert(selfSent.at(-1).includes(id));
+await until(() => selfSent.at(-1)?.includes(`#${id} (`), "the #sessions answer");
 ok("owner notes and #sessions work from the self chat");
 
 const waiting = call("wait_for_instinct", { wait_minutes: 1 });
@@ -231,19 +220,6 @@ ok("report_done closes the session and the next report opens a new one");
   await say("instinct", `#${other.id} still private`);
   assert.equal((await call("check_inbox")).text, "No new messages.");
   ok("late replies don't leak between projects");
-}
-
-// ---- rate limits
-{
-  const b2 = createBridge({ wa, store: createStore(null), token: "x", limits: { minGapSec: 60, maxPerHour: 3 } });
-  const s = b2.openSession({ cwd: "/r", project: "R" });
-  await b2.send({ session: s.id, kind: "start", body: "one" });
-  await assert.rejects(b2.send({ session: s.id, kind: "milestone", body: "two" }), /rate limited/);
-  await b2.send({ session: s.id, kind: "notice", body: "notice is allowed" });
-  await b2.send({ session: s.id, kind: "done", body: "done is allowed" });
-  const s2 = b2.openSession({ cwd: "/r2", project: "R2" });
-  await assert.rejects(b2.send({ session: s2.id, kind: "start", body: "x" }), /Hourly limit/);
-  ok("per-session gap and hourly cap are enforced");
 }
 
 // ---- dry run
@@ -290,18 +266,11 @@ ok("report_done closes the session and the next report opens a new one");
 {
   // The real bridge process, real MCP server and real simulate command, end to end
   const home = path.join(tmp, "dry-home");
-  const env = { ...process.env, INSTINCT_HOME: home, INSTINCT_BRIDGE_PORT: String(Number(process.env.INSTINCT_BRIDGE_PORT) + 1), INSTINCT_QUIET_SECONDS: "1" };
+  const env = { ...process.env, INSTINCT_HOME: home, INSTINCT_BRIDGE_PORT: String(Number(process.env.INSTINCT_BRIDGE_PORT) + 1), INSTINCT_QUIET_SECONDS: "1", INSTINCT_MIN_GAP_SECONDS: "0" };
   delete env.INSTINCT_NUMBER; // dry run needs no setup
   const dryBridge = spawn(process.execPath, [path.join(root, "bridge.js")], { env });
   let bridgeErr = "";
   dryBridge.stderr.on("data", (d) => (bridgeErr += d));
-  const until = async (fn, what) => {
-    for (let i = 0; i < 100; i++) {
-      if (fn()) return;
-      await sleep(100);
-    }
-    throw new Error(`timed out waiting for ${what}`);
-  };
   let sim, dryClient;
   try {
     await until(() => bridgeErr.includes("Listening"), "the dry-run bridge");
@@ -358,7 +327,6 @@ ok("report_done closes the session and the next report opens a new one");
 
 await client.close();
 bridge.server.close();
+bridge.queue.close();
 store.flush();
-fs.rmSync(tmp, { recursive: true, force: true });
-console.log(`\n${passed} checks passed`);
-process.exit(0);
+finish();

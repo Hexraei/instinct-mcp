@@ -63,9 +63,48 @@ function describeInbox(result, sessionId) {
   if (result.stopRequested) {
     out += "STOP REQUESTED by the owner. Finish or safely pause the current step, call report_done with where things stand, then stop working.\n\n";
   }
+  for (const p of result.problems ?? []) {
+    out +=
+      p.status === "failed"
+        ? `Your "${p.kind}" report was NOT delivered: ${p.error}.\n\n`
+        : `Your "${p.kind}" report may not have been delivered: ${p.error}. It won't be repeated automatically.\n\n`;
+  }
+  if (result.pause?.paused) out += `Sending is paused: ${result.pause.reason}. Reports wait until the owner unpauses.\n\n`;
   if (result.messages?.length) out += `${SAFETY_NOTE}\n\n${formatMessages(result.messages, sessionId)}`;
   else if (!result.stopRequested) out += "No new messages.";
   return out.trim();
+}
+
+const hasNews = (r) => Boolean(r.messages.length || r.stopRequested || r.problems?.length);
+
+const clock = (at) => {
+  const t = new Date(at);
+  const time = t.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return t.toDateString() === new Date().toDateString() ? time : `${t.toLocaleDateString([], { weekday: "short" })} ${time}`;
+};
+const minutesUntil = (at) => Math.max(1, Math.ceil((at - Date.now()) / 60_000));
+
+// Says honestly where a report stands. `r` comes from the bridge.
+function describeSend(r) {
+  const saved = "The report is saved and will go out on its own, so don't send it again.";
+  if (r.duplicate) return `Already waiting to be sent, so it wasn't queued twice. ${describeSend({ ...r, duplicate: false })}`;
+  switch (r.status) {
+    case "sent":
+      return r.mode === "dry-run" ? "DRY RUN: logged, not sent to WhatsApp." : "Sent to Instinct.";
+    case "sending":
+      return "Sending now.";
+    case "paused":
+      return `NOT SENT: all sending is paused (${r.why}). ${saved} Only the owner can unpause.`;
+    case "offline":
+      return `NOT SENT YET: ${r.why}. ${saved}`;
+    case "failed":
+      return `NOT SENT: WhatsApp refused it 3 times (${r.why}).`;
+    case "uncertain":
+      return `May not have been sent: ${r.why}. It won't be repeated automatically.`;
+    default:
+      if (r.at - Date.now() < 45_000) return "Queued, going out within a minute.";
+      return `NOT SENT YET: queued for about ${clock(r.at)} (in ${minutesUntil(r.at)} min), because of: ${r.why}. ${saved}`;
+  }
 }
 
 async function report(kind, body) {
@@ -75,34 +114,36 @@ async function report(kind, body) {
   }
   try {
     const s = await currentSession();
-    const { mode } = await api("POST", "/send", { session: s.id, kind, body, maxChars: cfg.maxChars });
-    return { session: s, label: mode === "dry-run" ? "DRY RUN: logged, not sent to WhatsApp" : "Sent" };
+    const r = await api("POST", "/send", { session: s.id, kind, body, maxChars: cfg.maxChars });
+    return { session: s, result: r, label: describeSend(r) };
   } catch (e) {
-    return { error: `Not sent: ${e.message}.${e.retryAfter ? ` Try again in about ${e.retryAfter} seconds.` : ""}` };
+    return { error: `Not sent: ${e.message}.` };
   }
 }
+
+// No point waiting for an answer to a report that won't leave for a while
+const leavesSoon = (r) => ["sent", "sending"].includes(r.status) || (r.status === "queued" && r.at - Date.now() < 120_000);
 
 async function waitForReplies(sessionId, minutes, includeClosed = false) {
   const deadline = Date.now() + minutes * 60_000;
   for (;;) {
     const left = Math.ceil((deadline - Date.now()) / 1000);
-    if (left <= 0) return { reason: "timeout", messages: [], stopRequested: false };
+    if (left <= 0) return { reason: "timeout", messages: [], problems: [], stopRequested: false };
     const r = await api("POST", "/wait", { session: sessionId, waitSeconds: Math.min(left, 240), includeClosed });
-    if (r.messages.length || r.stopRequested) return r;
+    if (hasNews(r)) return r;
   }
 }
 
 async function reportAndWait(kind, body, minutes) {
   const sent = await report(kind, body);
   if (sent.error) return fail(sent.error);
+  const carryOn = "Carry on with work that doesn't depend on the answer, and use check_inbox or wait_for_instinct later.";
+  const session = `Session #${sent.session.id}.`;
+  if (!leavesSoon(sent.result)) return text(`${sent.label} ${session} ${carryOn}`);
   const r = await waitForReplies(sent.session.id, minutes);
-  if (!r.messages.length && !r.stopRequested) {
-    return text(
-      `${sent.label}. Session #${sent.session.id}. No reply within ${minutes} min. ` +
-        "Carry on with work that doesn't depend on the answer, and use check_inbox or wait_for_instinct later."
-    );
-  }
-  return text(`${sent.label}. Session #${sent.session.id}.\n\n${describeInbox(r, sent.session.id)}`);
+  const now = await api("GET", `/report?id=${sent.result.id}`).then(describeSend, () => sent.label);
+  if (!hasNews(r)) return text(`${now} ${session} No reply within ${minutes} min. ${carryOn}`);
+  return text(`${now} ${session}\n\n${describeInbox(r, sent.session.id)}`);
 }
 
 // ---------- MCP server ----------
@@ -121,12 +162,13 @@ server.registerTool(
     try {
       const s = await currentSession();
       const ib = await api("GET", `/inbox?session=${s.id}&mark=0&closed=1`);
-      const { mode } = await api("GET", "/health");
+      const { mode, pause, queue } = await api("GET", "/health");
       const cfg = projectConfig();
       return text(
         [
           `Session: #${s.id} (project "${s.project}")`,
           `Mode: ${modeLabel(mode)}`,
+          `Sending: ${pause.paused ? `PAUSED (${pause.reason}). Only the owner can unpause` : "allowed"}, ${queue.waiting} waiting, ${queue.sentLastHour} sent in the last hour, ${queue.sentLastDay} in the last day`,
           `Status: ${s.status}${s.stopRequested ? ", STOP REQUESTED by the owner" : ""}`,
           `Unread messages: ${ib.messages.length}`,
           `Allowed reports: ${cfg.allow.join(", ")}`,
@@ -151,7 +193,7 @@ server.registerTool(
   },
   async ({ goal, plan }) => {
     const sent = await report("start", `Goal: ${goal}${plan ? `\n\nPlan:\n${plan}` : ""}`);
-    return sent.error ? fail(sent.error) : text(`${sent.label}. This session is #${sent.session.id}.`);
+    return sent.error ? fail(sent.error) : text(`${sent.label} This session is #${sent.session.id}.`);
   }
 );
 
@@ -209,7 +251,7 @@ server.registerTool(
   },
   async ({ summary, next_steps }) => {
     const sent = await report("done", `${summary}${next_steps ? `\n\nNext: ${next_steps}` : ""}`);
-    return sent.error ? fail(sent.error) : text(`${sent.label}. Session #${sent.session.id} is closed.`);
+    return sent.error ? fail(sent.error) : text(`${sent.label} Session #${sent.session.id} is closed.`);
   }
 );
 
@@ -242,7 +284,7 @@ server.registerTool(
     try {
       const s = await currentSession();
       const r = await waitForReplies(s.id, wait_minutes, true);
-      return text(r.messages.length || r.stopRequested ? describeInbox(r, s.id) : `No messages within ${wait_minutes} min.`);
+      return text(hasNews(r) ? describeInbox(r, s.id) : `No messages within ${wait_minutes} min.`);
     } catch (e) {
       return fail(e.message);
     }
