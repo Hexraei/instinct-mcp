@@ -48,7 +48,7 @@ The bridge keeps running in the background with the code it started with. After 
 - The default must be the safe choice. Riskier behaviour needs an explicit opt-in.
 - Everything that leaves goes through the queue and `guardSocket` in `lib/whatsapp.js`.
 - Every entry point imports `lib/quiet.js` first. It keeps encryption keys out of the output.
-- New behaviour needs a test. New settings need a line in the README and the changelog.
+- New behaviour needs a test. New settings need a line in `docs/configuration.md` and the changelog.
 - It has to work on Windows, macOS and Linux.
 - Avoid new dependencies.
 - Never commit logs, phone numbers, real messages or anything from `~/.instinct-mcp`.

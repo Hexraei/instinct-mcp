@@ -4,7 +4,7 @@
 
 Use **[Report a vulnerability](https://github.com/Hexraei/instinct-mcp/security/advisories/new)** on GitHub. Please don't open a public issue for it.
 
-Say what could happen, how to reproduce it (use a [dry run](README.md#try-it-without-whatsapp)), and your version and operating system. This is a small project run in spare time, so a first answer can take a week.
+Say what could happen, how to reproduce it (use a [dry run](docs/usage.md#dry-run)), and your version and operating system. This is a small project run in spare time, so a first answer can take a week.
 
 **Never send or post these, not even privately:**
 
