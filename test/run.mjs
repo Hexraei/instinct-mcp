@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -35,6 +36,25 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   }
   assert(r.includes("~/secret/file.txt"));
   ok("secrets and home paths are stripped");
+}
+
+// ---- encryption keys stay out of the log
+{
+  // libsignal prints whole session objects, private keys included, when it closes a session
+  const code = `
+    await import("./lib/whatsapp.js");
+    const { createRequire } = await import("node:module");
+    const SessionRecord = createRequire(process.cwd() + "/index.js")("libsignal/src/session_record.js");
+    const session = { indexInfo: { closed: -1 }, currentRatchet: { privKey: Buffer.from("c0ffee", "hex"), rootKey: "ROOTSECRET" } };
+    new SessionRecord().closeSession(session);
+    console.error("plain text still prints", 42);
+  `;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], { cwd: root, encoding: "utf8" });
+  const out = r.stdout + r.stderr;
+  assert.equal(r.status, 0, out);
+  assert(out.includes("Closing session") && out.includes("plain text still prints 42"), out);
+  for (const bad of ["privKey", "c0 ff ee", "ROOTSECRET"]) assert(!out.includes(bad), `log leaked ${bad}`);
+  ok("WhatsApp encryption keys are never printed to the log");
 }
 
 // ---- project allowlist
