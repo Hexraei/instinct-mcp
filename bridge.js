@@ -1,0 +1,309 @@
+#!/usr/bin/env node
+// The bridge: the only process that holds your WhatsApp connection.
+// Every Claude session and the overnight runner talk to it over a local,
+// token-protected HTTP API on 127.0.0.1. The MCP server starts it automatically.
+//
+//   instinct-bridge login --number 14155550123   link WhatsApp and save Instinct's number
+//   instinct-bridge                              run it yourself (optional)
+
+import http from "node:http";
+import net from "node:net";
+import fs from "node:fs";
+import { pathToFileURL } from "node:url";
+import {
+  AUTH_DIR, PORT, files, ensureHome, getToken, instinctNumber, makeLog, saveGlobalConfig,
+} from "./lib/config.js";
+import { prepareOutgoing } from "./lib/redact.js";
+import { LABELS, findSession, formatOutgoing } from "./lib/router.js";
+import { createStore } from "./lib/store.js";
+
+const log = makeLog("instinct-bridge");
+
+class HttpError extends Error {
+  constructor(status, message, retryAfter) {
+    super(message);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
+export function createBridge({ wa, store, token, limits = {} }) {
+  const maxPerHour = limits.maxPerHour ?? (Number(process.env.INSTINCT_MAX_PER_HOUR) || 20);
+  const minGapSec = limits.minGapSec ?? Number(process.env.INSTINCT_MIN_GAP_SECONDS ?? 60);
+  const quietSecDefault = limits.quietSec ?? (Number(process.env.INSTINCT_QUIET_SECONDS) || 10);
+  const sentTimes = [];
+  const waiters = new Map(); // sessionId -> Set<fn>
+  let lastUntagged = null; // kept in memory only, for the "#id last" command
+
+  const getSession = (id) => {
+    const s = store.state.sessions[id];
+    if (!s) throw new HttpError(404, `Unknown session #${id}`);
+    return s;
+  };
+  const notify = (id, evt) => (waiters.get(id) || new Set()).forEach((fn) => fn(evt));
+  const deliver = (session, from, text, via) => {
+    const m = store.addMessage({ session, from, text, via });
+    notify(session, m);
+    return m;
+  };
+  const noteToSelf = (text) => wa.sendToSelf(`instinct-mcp: ${text}`).catch(() => {});
+
+  // Messages arriving on WhatsApp
+  async function handleIncoming(evt) {
+    if (evt.from === "instinct") {
+      const known = new Set(Object.keys(store.state.sessions));
+      const hit = findSession(evt.text, known, evt.quotedId, store.state.sentIndex);
+      if (hit) deliver(hit.session, "instinct", evt.text, hit.via);
+      else lastUntagged = { text: evt.text, at: Date.now() }; // your normal chat: never stored
+      return;
+    }
+    if (evt.from === "self") return handleOwnerCommand(evt.text.trim());
+  }
+
+  // Commands you type in WhatsApp's "Message yourself" chat
+  async function handleOwnerCommand(t) {
+    if (/^#sessions$/i.test(t)) {
+      const active = Object.values(store.state.sessions).filter((s) => s.status === "active");
+      return noteToSelf(active.length
+        ? "active sessions:\n" + active.map((s) => `#${s.id} (${s.project})${s.stopRequested ? " [stop requested]" : ""}`).join("\n")
+        : "no active sessions");
+    }
+    const m = t.match(/^#([a-z0-9][a-z0-9-]{2,40})(?:\s+([\s\S]*))?$/i);
+    if (!m) return;
+    const id = m[1].toLowerCase();
+    const rest = (m[2] || "").trim();
+    const s = store.state.sessions[id];
+    if (!s) return noteToSelf(`no session #${id}. Send #sessions to list them.`);
+
+    if (/^last$/i.test(rest)) {
+      if (!lastUntagged) return noteToSelf("there's no untagged Instinct message to forward");
+      deliver(id, "instinct", lastUntagged.text, "forwarded");
+      lastUntagged = null;
+      return noteToSelf(`forwarded Instinct's last message to #${id}`);
+    }
+    if (/^stop$/i.test(rest)) {
+      s.stopRequested = true;
+      store.save();
+      notify(id, { stop: true });
+      return noteToSelf(`#${id} will wrap up and stop at its next check-in`);
+    }
+    if (/^resume$/i.test(rest)) {
+      s.stopRequested = false;
+      store.save();
+      return noteToSelf(`#${id} stop request cleared`);
+    }
+    if (rest) {
+      deliver(id, "owner", rest, "owner");
+      return noteToSelf(`sent to #${id}`);
+    }
+  }
+  wa.onMessage((evt) => handleIncoming(evt).catch((e) => log("Incoming message error:", e.message)));
+
+  // API actions
+  function openSession({ cwd, project, sessionId, fresh }) {
+    if (sessionId && store.state.sessions[sessionId]) return store.state.sessions[sessionId];
+    if (!cwd || !project) throw new HttpError(400, "cwd and project are required");
+    const existing = store.activeForDir(cwd);
+    if (existing && !fresh) return existing;
+    if (existing) existing.status = "archived";
+    return store.createSession({ cwd, project });
+  }
+
+  async function send({ session, kind, body, maxChars }) {
+    const s = getSession(session);
+    if (!LABELS[kind]) throw new HttpError(400, `Unknown report type "${kind}"`);
+    if (s.status !== "active") throw new HttpError(409, `Session #${s.id} is ${s.status}`);
+    const clean = prepareOutgoing(body, maxChars);
+    if (!clean) throw new HttpError(400, "Nothing to send");
+
+    const now = Date.now();
+    while (sentTimes.length && now - sentTimes[0] > 3_600_000) sentTimes.shift();
+    if (sentTimes.length >= maxPerHour) {
+      throw new HttpError(429, `Hourly limit of ${maxPerHour} WhatsApp messages reached`, Math.ceil((sentTimes[0] + 3_600_000 - now) / 1000));
+    }
+    const gap = now - s.lastSentAt;
+    if (kind !== "done" && kind !== "notice" && gap < minGapSec * 1000) {
+      throw new HttpError(429, "Reports from one session are rate limited", Math.ceil((minGapSec * 1000 - gap) / 1000));
+    }
+
+    const text = formatOutgoing(s.id, s.project, kind, clean);
+    const waId = await wa.send(text);
+    sentTimes.push(now);
+    s.lastSentAt = now;
+    if (kind === "done") s.status = "done";
+    store.indexSent(waId, s.id);
+    store.addMessage({ session: s.id, from: "claude", text, via: kind });
+    return { sent: text };
+  }
+
+  function inbox(sessionId, mark = true) {
+    const s = getSession(sessionId);
+    const messages = store.unread(sessionId);
+    if (mark && messages.length) store.markRead(sessionId, messages.at(-1).seq);
+    return { messages, stopRequested: s.stopRequested, status: s.status };
+  }
+
+  // Waits until Instinct (or you) replies and then goes quiet, or a stop is requested, or time runs out.
+  function wait({ session, waitSeconds = 120, quietSeconds }, signal) {
+    const s = getSession(session);
+    const waitMs = Math.min(Math.max(Number(waitSeconds) || 120, 1), 280) * 1000;
+    const quietMs = Math.min(Math.max(Number(quietSeconds) || quietSecDefault, 1), 60) * 1000;
+    return new Promise((resolve) => {
+      let quietTimer;
+      let set = waiters.get(session);
+      if (!set) waiters.set(session, (set = new Set()));
+      const finish = (reason) => {
+        clearTimeout(quietTimer);
+        clearTimeout(hard);
+        set.delete(onEvent);
+        resolve({ reason, ...inbox(session) });
+      };
+      const onEvent = (evt) => {
+        if (evt.stop) return finish("stop");
+        clearTimeout(quietTimer);
+        quietTimer = setTimeout(() => finish("quiet"), quietMs);
+      };
+      const hard = setTimeout(() => finish("timeout"), waitMs);
+      set.add(onEvent);
+      signal?.addEventListener("abort", () => finish("aborted"));
+      if (s.stopRequested) return finish("stop");
+      if (store.unread(session).length) onEvent({});
+    });
+  }
+
+  function setStatus({ session, status }) {
+    const s = getSession(session);
+    if (!["active", "done"].includes(status)) throw new HttpError(400, "status must be active or done");
+    s.status = status;
+    store.save();
+    return s;
+  }
+
+  // HTTP server
+  const server = http.createServer(async (req, res) => {
+    const reply = (code, obj) => {
+      res.writeHead(code, { "content-type": "application/json" });
+      res.end(JSON.stringify(obj));
+    };
+    try {
+      if (req.headers.authorization !== `Bearer ${token}`) return reply(401, { error: "unauthorized" });
+      const url = new URL(req.url, "http://127.0.0.1");
+      let body = {};
+      if (req.method === "POST") {
+        let raw = "";
+        for await (const chunk of req) {
+          raw += chunk;
+          if (raw.length > 100_000) throw new HttpError(413, "Request too large");
+        }
+        body = raw ? JSON.parse(raw) : {};
+      }
+      const q = Object.fromEntries(url.searchParams);
+      const route = `${req.method} ${url.pathname}`;
+
+      if (route === "GET /health") return reply(200, { ok: true, whatsapp: wa.isConnected(), pid: process.pid });
+      if (route === "POST /session") return reply(200, openSession(body));
+      if (route === "GET /session") return reply(200, getSession(q.id));
+      if (route === "POST /send") return reply(200, await send(body));
+      if (route === "GET /inbox") return reply(200, inbox(q.session, q.mark !== "0"));
+      if (route === "POST /status") return reply(200, setStatus(body));
+      if (route === "POST /wait") {
+        const ac = new AbortController();
+        res.on("close", () => ac.abort());
+        const result = await wait(body, ac.signal);
+        if (!res.writableEnded && !res.destroyed) reply(200, result);
+        return;
+      }
+      reply(404, { error: "not found" });
+    } catch (e) {
+      reply(e.status || 500, { error: e.message, retryAfter: e.retryAfter });
+    }
+  });
+
+  return { server, handleIncoming, send, inbox, wait, openSession };
+}
+
+function portInUse(port) {
+  return new Promise((resolve) => {
+    const s = net.connect(port, "127.0.0.1");
+    s.once("connect", () => (s.destroy(), resolve(true)));
+    s.once("error", () => resolve(false));
+  });
+}
+
+async function main() {
+  const { createWhatsApp } = await import("./lib/whatsapp.js");
+  const args = process.argv.slice(2);
+
+  if (["-h", "--help", "help"].includes(args[0])) {
+    console.error(`instinct-bridge: holds the WhatsApp connection for instinct-mcp
+
+  instinct-bridge login --number 14155550123   link WhatsApp and save Instinct's number
+  instinct-bridge                              run the bridge (the MCP server starts it for you)`);
+    return;
+  }
+
+  ensureHome();
+
+  if (args[0] === "login") {
+    const i = args.indexOf("--number");
+    const number = i >= 0 ? String(args[i + 1] || "").replace(/\D/g, "") : "";
+    if (number) saveGlobalConfig({ instinctNumber: number });
+    if (!instinctNumber()) {
+      console.error("Add Instinct's WhatsApp number: instinct-mcp login --number 14155550123");
+      process.exit(1);
+    }
+    if (await portInUse(PORT)) {
+      console.error("The bridge is running. Close your AI apps (or stop the bridge) before logging in again.");
+      process.exit(1);
+    }
+    const wa = createWhatsApp({ authDir: AUTH_DIR, instinctNumber: instinctNumber(), loginMode: true, log });
+    await wa.connect();
+    await wa.ready;
+    console.error(`\nLinked. Instinct's number: +${instinctNumber()}\nSession saved in ${AUTH_DIR}\n`);
+    console.error("Last step: send Instinct this once in WhatsApp:");
+    console.error('  "When a message starts with [DEV #something], always start your reply with that same #something tag."\n');
+    setTimeout(() => process.exit(0), 3000);
+    return;
+  }
+
+  if (!instinctNumber()) {
+    log('No Instinct number set. Run "instinct-mcp login --number <number>".');
+    process.exit(1);
+  }
+
+  const token = getToken();
+  const store = createStore(files.state);
+  const wa = createWhatsApp({ authDir: AUTH_DIR, instinctNumber: instinctNumber(), log });
+  const { server } = createBridge({ wa, store, token });
+
+  server.on("error", (e) => {
+    if (e.code === "EADDRINUSE") {
+      log("Another bridge is already running.");
+      process.exit(0);
+    }
+    throw e;
+  });
+  server.listen(PORT, "127.0.0.1", async () => {
+    log(`Listening on 127.0.0.1:${PORT}`);
+    await wa.connect();
+  });
+
+  const stop = () => {
+    store.flush();
+    process.exit(0);
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
+}
+
+const invokedDirectly = (() => {
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(process.argv[1])).href;
+  } catch {
+    return false;
+  }
+})();
+if (invokedDirectly) main().catch((e) => {
+  log(e.stack || e.message);
+  process.exit(1);
+});

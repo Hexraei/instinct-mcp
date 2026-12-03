@@ -1,10 +1,11 @@
 {
   "name": "instinct-mcp",
-  "version": "0.1.0",
-  "description": "MCP server that talks to Instinct over WhatsApp",
+  "version": "0.2.0",
+  "description": "Let local AI coding agents report to Instinct over WhatsApp and get its reviews, with per-session routing and an overnight runner",
   "scripts": {
     "login": "node index.js login",
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node test/run.mjs"
   },
   "keywords": [
     "mcp",
@@ -20,12 +21,15 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@whiskeysockets/baileys": "^7.0.1",
+    "cross-spawn": "^8.0.0",
     "pino": "^10.4.0",
     "qrcode-terminal": "^0.12.0",
     "zod": "^4.6.7"
   },
   "bin": {
-    "instinct-mcp": "index.js"
+    "instinct-mcp": "index.js",
+    "instinct-bridge": "bridge.js",
+    "instinct-overnight": "overnight.js"
   },
   "engines": {
     "node": ">=20"
@@ -37,6 +41,9 @@
   "homepage": "https://github.com/Hexraei/instinct-mcp#readme",
   "files": [
     "index.js",
+    "bridge.js",
+    "overnight.js",
+    "lib/",
     "README.md",
     "LICENSE"
   ]
