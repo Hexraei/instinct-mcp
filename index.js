@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
-import { makeLog, projectConfig, projectDir } from "./lib/config.js";
+import { makeLog, modeLabel, projectConfig, projectDir } from "./lib/config.js";
 import { api, ensureBridge, openSession } from "./lib/client.js";
 
 const log = makeLog("instinct-mcp");
@@ -74,8 +74,8 @@ async function report(kind, body) {
   }
   try {
     const s = await currentSession();
-    await api("POST", "/send", { session: s.id, kind, body, maxChars: cfg.maxChars });
-    return { session: s };
+    const { mode } = await api("POST", "/send", { session: s.id, kind, body, maxChars: cfg.maxChars });
+    return { session: s, label: mode === "dry-run" ? "DRY RUN: logged, not sent to WhatsApp" : "Sent" };
   } catch (e) {
     return { error: `Not sent: ${e.message}.${e.retryAfter ? ` Try again in about ${e.retryAfter} seconds.` : ""}` };
   }
@@ -97,11 +97,11 @@ async function reportAndWait(kind, body, minutes) {
   const r = await waitForReplies(sent.session.id, minutes);
   if (!r.messages.length && !r.stopRequested) {
     return text(
-      `Sent to Instinct as #${sent.session.id}. No reply within ${minutes} min. ` +
+      `${sent.label}. Session #${sent.session.id}. No reply within ${minutes} min. ` +
         "Carry on with work that doesn't depend on the answer, and use check_inbox or wait_for_instinct later."
     );
   }
-  return text(`Sent to Instinct as #${sent.session.id}.\n\n${describeInbox(r, sent.session.id)}`);
+  return text(`${sent.label}. Session #${sent.session.id}.\n\n${describeInbox(r, sent.session.id)}`);
 }
 
 // ---------- MCP server ----------
@@ -120,10 +120,12 @@ server.registerTool(
     try {
       const s = await currentSession();
       const ib = await api("GET", `/inbox?session=${s.id}&mark=0&closed=1`);
+      const { mode } = await api("GET", "/health");
       const cfg = projectConfig();
       return text(
         [
           `Session: #${s.id} (project "${s.project}")`,
+          `Mode: ${modeLabel(mode)}`,
           `Status: ${s.status}${s.stopRequested ? ", STOP REQUESTED by the owner" : ""}`,
           `Unread messages: ${ib.messages.length}`,
           `Allowed reports: ${cfg.allow.join(", ")}`,
@@ -148,7 +150,7 @@ server.registerTool(
   },
   async ({ goal, plan }) => {
     const sent = await report("start", `Goal: ${goal}${plan ? `\n\nPlan:\n${plan}` : ""}`);
-    return sent.error ? fail(sent.error) : text(`Sent. This session is #${sent.session.id}.`);
+    return sent.error ? fail(sent.error) : text(`${sent.label}. This session is #${sent.session.id}.`);
   }
 );
 
@@ -206,7 +208,7 @@ server.registerTool(
   },
   async ({ summary, next_steps }) => {
     const sent = await report("done", `${summary}${next_steps ? `\n\nNext: ${next_steps}` : ""}`);
-    return sent.error ? fail(sent.error) : text(`Sent. Session #${sent.session.id} is closed.`);
+    return sent.error ? fail(sent.error) : text(`${sent.label}. Session #${sent.session.id} is closed.`);
   }
 );
 

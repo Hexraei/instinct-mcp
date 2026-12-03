@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -11,6 +11,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "instinct-test-"));
 process.env.INSTINCT_HOME = path.join(tmp, "home");
 process.env.INSTINCT_BRIDGE_PORT = String(40000 + Math.floor(Math.random() * 20000));
 process.env.INSTINCT_NUMBER = "14155550123";
+process.env.INSTINCT_DRY_RUN = "1"; // nothing in this file may ever reach real WhatsApp
 
 const { getToken, projectConfig } = await import("../lib/config.js");
 const { redact } = await import("../lib/redact.js");
@@ -73,6 +74,7 @@ const sent = [];
 const selfSent = [];
 let incoming;
 const wa = {
+  mode: "dry-run",
   isConnected: () => true,
   onMessage: (cb) => (incoming = cb),
   send: async (t) => (sent.push(t), `WA${sent.length}`),
@@ -218,6 +220,116 @@ ok("report_done closes the session and the next report opens a new one");
   const s2 = b2.openSession({ cwd: "/r2", project: "R2" });
   await assert.rejects(b2.send({ session: s2.id, kind: "start", body: "x" }), /Hourly limit/);
   ok("per-session gap and hourly cap are enforced");
+}
+
+// ---- dry run
+{
+  const { createWhatsApp } = await import("../lib/whatsapp.js");
+  assert.throws(() => createWhatsApp({ authDir: tmp, instinctNumber: "1", log() {} }), /dry run/i);
+  const login = spawnSync(process.execPath, [path.join(root, "bridge.js"), "login", "--number", "14155550123"], { encoding: "utf8", env: process.env, timeout: 20_000 });
+  assert.equal(login.status, 1);
+  assert(/dry run/i.test(login.stderr), login.stderr);
+  ok("dry run refuses to open or link WhatsApp");
+}
+{
+  // Separate process per value, because the mode is fixed when config.js loads
+  const modeFor = (v) => {
+    const env = { ...process.env, INSTINCT_DRY_RUN: v };
+    delete env.INSTINCT_BRIDGE_PORT;
+    const code = 'const c = await import("./lib/config.js"); console.log(JSON.stringify([c.DRY_RUN, c.PORT, c.files.state]))';
+    return JSON.parse(spawnSync(process.execPath, ["--input-type=module", "-e", code], { cwd: root, env, encoding: "utf8" }).stdout);
+  };
+  const live = modeFor("0");
+  assert.equal(live[0], false);
+  for (const v of ["1", "true", "yes", "typo"]) assert.equal(modeFor(v)[0], true, v);
+  assert.equal(modeFor("")[0], false);
+  const dry = modeFor("1");
+  assert.notEqual(dry[1], live[1]);
+  assert.notEqual(dry[2], live[2]);
+  ok("dry run uses its own port and state file");
+}
+{
+  const liveSent = [];
+  const liveWa = { mode: "live", isConnected: () => true, onMessage() {}, send: async (t) => liveSent.push(t), sendToSelf: async () => {} };
+  const b = createBridge({ wa: liveWa, store: createStore(null), token: "t", limits: { minGapSec: 0 } });
+  await new Promise((r) => b.server.listen(0, "127.0.0.1", r));
+  const s = b.openSession({ cwd: "/live", project: "L" });
+  const post = (route, body, headers = {}) =>
+    fetch(`http://127.0.0.1:${b.server.address().port}${route}`, { method: "POST", headers: { authorization: "Bearer t", ...headers }, body: JSON.stringify(body) });
+  const r = await post("/send", { session: s.id, kind: "start", body: "x" }, { "x-instinct-dry-run": "1" });
+  assert.equal(r.status, 409);
+  assert.equal(liveSent.length, 0);
+  assert.equal((await post("/simulate", { from: "instinct", text: "fake" })).status, 403);
+  b.server.close();
+  ok("a live bridge refuses dry-run clients and fake messages");
+}
+{
+  // The real bridge process, real MCP server and real simulate command, end to end
+  const home = path.join(tmp, "dry-home");
+  const env = { ...process.env, INSTINCT_HOME: home, INSTINCT_BRIDGE_PORT: String(Number(process.env.INSTINCT_BRIDGE_PORT) + 1), INSTINCT_QUIET_SECONDS: "1" };
+  delete env.INSTINCT_NUMBER; // dry run needs no setup
+  const dryBridge = spawn(process.execPath, [path.join(root, "bridge.js")], { env });
+  let bridgeErr = "";
+  dryBridge.stderr.on("data", (d) => (bridgeErr += d));
+  const until = async (fn, what) => {
+    for (let i = 0; i < 100; i++) {
+      if (fn()) return;
+      await sleep(100);
+    }
+    throw new Error(`timed out waiting for ${what}`);
+  };
+  let sim, dryClient;
+  try {
+    await until(() => bridgeErr.includes("Listening"), "the dry-run bridge");
+    assert(bridgeErr.includes("DRY RUN") && !bridgeErr.includes("LIVE"), bridgeErr);
+    ok("startup banner says DRY RUN");
+
+    dryClient = new Client({ name: "dry", version: "1" });
+    await dryClient.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(root, "index.js")], cwd: projDir, env, stderr: "ignore" }));
+    const dcall = async (name, args = {}) => (await dryClient.callTool({ name, arguments: args })).content[0].text;
+    const dinfo = await dcall("session_info");
+    assert(dinfo.includes("Mode: DRY RUN"), dinfo);
+    const did = dinfo.match(/#([a-z0-9-]+)/)[1];
+    ok("session_info shows the mode");
+
+    // simulate without INSTINCT_DRY_RUN set: it must switch itself to dry run
+    const simEnv = { ...env };
+    delete simEnv.INSTINCT_DRY_RUN;
+    sim = spawn(process.execPath, [path.join(root, "bridge.js"), "simulate"], { env: simEnv });
+    let simOut = "";
+    sim.stdout.on("data", (d) => (simOut += d));
+    sim.stderr.on("data", (d) => (simOut += d));
+    await until(() => simOut.includes("/quit"), "simulate to start");
+
+    const pending = dcall("report_milestone", { summary: "Dry milestone", tests: "1 passed", changes: "a.ts", wait_minutes: 1 });
+    await until(() => simOut.includes("Dry milestone"), "the report to show in simulate");
+    sim.stdin.write(`#${did} Looks fine\n`);
+    const verdict = await pending;
+    assert(verdict.includes("Looks fine") && verdict.includes("DRY RUN"), verdict);
+    sim.stdin.write("/quote Quoted reply\n");
+    await until(() => simOut.includes("by quote"), "the quoted reply");
+    assert((await dcall("check_inbox")).includes("Quoted reply"));
+    sim.stdin.write("just chatting\n");
+    await until(() => simOut.includes("normal chat"), "the untagged message");
+    assert.equal(await dcall("check_inbox"), "No new messages.");
+    sim.stdin.write("/me #sessions\n");
+    await until(() => simOut.includes("active sessions"), "the self-chat answer");
+    const exited = new Promise((r) => sim.once("exit", r));
+    sim.stdin.write("/quit\n");
+    assert.equal(await exited, 0);
+    ok("simulate drives the whole flow: replies, quotes, normal chat and owner commands");
+
+    const dryLog = fs.readFileSync(path.join(home, "dry-run.log"), "utf8");
+    assert(dryLog.includes("Dry milestone") && dryLog.includes("active sessions"));
+    assert(bridgeErr.includes("Dry milestone"));
+    assert(!fs.existsSync(path.join(home, "auth")), "dry run touched WhatsApp credentials");
+    ok("dry-run messages go to dry-run.log and stderr only");
+  } finally {
+    await dryClient?.close();
+    sim?.kill();
+    const gone = new Promise((r) => dryBridge.once("exit", r));
+    if (dryBridge.kill()) await gone;
+  }
 }
 
 await client.close();

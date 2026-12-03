@@ -209,8 +209,9 @@ Add `.instinct-mcp.json` to a project:
 | `INSTINCT_NUMBER` | saved by `login` | Instinct's WhatsApp number |
 | `INSTINCT_PROJECT_DIR` | current folder | Which project this server reports for |
 | `INSTINCT_SESSION` | | Force a specific session tag |
+| `INSTINCT_DRY_RUN` | off | Set to `1` to run without WhatsApp (see Development) |
 | `INSTINCT_HOME` | `~/.instinct-mcp` | Where the session, state and log live |
-| `INSTINCT_BRIDGE_PORT` | `47821` | Local port for the bridge (localhost only) |
+| `INSTINCT_BRIDGE_PORT` | `47821` (`47822` in a dry run) | Local port for the bridge (localhost only) |
 | `INSTINCT_MAX_PER_HOUR` | `20` | WhatsApp messages per hour, all sessions together |
 | `INSTINCT_MIN_GAP_SECONDS` | `60` | Minimum gap between reports from one session |
 | `INSTINCT_QUIET_SECONDS` | `10` | How long Instinct must be quiet before a reply counts as complete |
@@ -244,6 +245,28 @@ Add `.instinct-mcp.json` to a project:
 ```bash
 npm test   # end-to-end tests with a simulated WhatsApp
 ```
+
+### Dry run
+
+Set `INSTINCT_DRY_RUN=1` to use everything without touching WhatsApp. Messages are written to `~/.instinct-mcp/dry-run.log` instead of being sent, and no login is needed. Anything except `0`, `false`, `no`, `off` or empty turns it on.
+
+To try the whole flow by hand, run this in one terminal:
+
+```bash
+instinct-bridge simulate
+```
+
+Then start your AI app with `INSTINCT_DRY_RUN=1` in its environment. Reports show up in the simulator, and what you type there is delivered as if it came from WhatsApp:
+
+| Type | What it simulates |
+| --- | --- |
+| `#kiyo-ai-3b91 Looks good` | Instinct replying to a session |
+| `Your dentist is at 4pm` | Instinct's normal chat, which is ignored |
+| `/quote Looks good` | Instinct replying by quoting the latest report |
+| `/me #kiyo-ai-3b91 stop` | You, in your "Message yourself" chat |
+| `/quit` | Closes the simulator |
+
+A dry run has its own port and state file, so it can run next to a live bridge. A live bridge refuses requests from a dry run. `session_info` and the bridge's startup banner show which mode you're in.
 
 Ideas welcome: images and files, voice note transcription, iMessage on macOS, other chat agents like Meta's Muse.
 

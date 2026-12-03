@@ -5,13 +5,15 @@
 //
 //   instinct-bridge login --number 14155550123   link WhatsApp and save Instinct's number
 //   instinct-bridge                              run it yourself (optional)
+//   instinct-bridge simulate                     type fake messages into a dry-run bridge
 
 import http from "node:http";
 import net from "node:net";
 import fs from "node:fs";
-import { pathToFileURL } from "node:url";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  AUTH_DIR, PORT, files, ensureHome, getToken, instinctNumber, makeLog, saveGlobalConfig,
+  AUTH_DIR, DRY_RUN, PORT, files, ensureHome, getToken, instinctNumber, makeLog, modeLabel, saveGlobalConfig,
 } from "./lib/config.js";
 import { prepareOutgoing } from "./lib/redact.js";
 import { LABELS, findSession, formatOutgoing } from "./lib/router.js";
@@ -31,6 +33,7 @@ export function createBridge({ wa, store, token, limits = {} }) {
   const maxPerHour = limits.maxPerHour ?? (Number(process.env.INSTINCT_MAX_PER_HOUR) || 20);
   const minGapSec = limits.minGapSec ?? Number(process.env.INSTINCT_MIN_GAP_SECONDS ?? 60);
   const quietSecDefault = limits.quietSec ?? (Number(process.env.INSTINCT_QUIET_SECONDS) || 10);
+  const mode = wa.mode === "dry-run" ? "dry-run" : "live";
   const sentTimes = [];
   const waiters = new Map(); // sessionId -> Set<fn>
   let lastUntagged = null; // kept in memory only, for the "#id last" command
@@ -55,7 +58,7 @@ export function createBridge({ wa, store, token, limits = {} }) {
       const hit = findSession(evt.text, known, evt.quotedId, store.state.sentIndex);
       if (hit) deliver(hit.session, "instinct", evt.text, hit.via);
       else lastUntagged = { text: evt.text, at: Date.now() }; // your normal chat: never stored
-      return;
+      return hit;
     }
     if (evt.from === "self") return handleOwnerCommand(evt.text.trim());
   }
@@ -133,7 +136,7 @@ export function createBridge({ wa, store, token, limits = {} }) {
     if (kind === "done") s.status = "done";
     store.indexSent(waId, s.id);
     store.addMessage({ session: s.id, from: "claude", text, via: kind });
-    return { sent: text };
+    return { sent: text, mode };
   }
 
   // With includeClosed, also covers this folder's finished sessions, so a reply that
@@ -190,6 +193,13 @@ export function createBridge({ wa, store, token, limits = {} }) {
     return s;
   }
 
+  // Fake incoming messages, for "instinct-bridge simulate"
+  async function simulateIncoming({ from, text, quote }) {
+    if (!["instinct", "self"].includes(from) || !text) throw new HttpError(400, "from (instinct or self) and text are required");
+    const routed = await handleIncoming({ from, text: String(text), quotedId: quote ? wa.lastReportId() : null, at: Date.now() });
+    return { routed: from === "instinct" ? routed : null };
+  }
+
   // HTTP server
   const server = http.createServer(async (req, res) => {
     const reply = (code, obj) => {
@@ -198,6 +208,9 @@ export function createBridge({ wa, store, token, limits = {} }) {
     };
     try {
       if (req.headers.authorization !== `Bearer ${token}`) return reply(401, { error: "unauthorized" });
+      if (mode === "live" && req.headers["x-instinct-dry-run"]) {
+        throw new HttpError(409, "This bridge is LIVE, but the request came from a dry run. Nothing was sent");
+      }
       const url = new URL(req.url, "http://127.0.0.1");
       let body = {};
       if (req.method === "POST") {
@@ -211,12 +224,17 @@ export function createBridge({ wa, store, token, limits = {} }) {
       const q = Object.fromEntries(url.searchParams);
       const route = `${req.method} ${url.pathname}`;
 
-      if (route === "GET /health") return reply(200, { ok: true, whatsapp: wa.isConnected(), pid: process.pid });
+      if (route === "GET /health") return reply(200, { ok: true, mode, whatsapp: wa.isConnected(), pid: process.pid });
       if (route === "POST /session") return reply(200, openSession(body));
       if (route === "GET /session") return reply(200, getSession(q.id));
       if (route === "POST /send") return reply(200, await send(body));
       if (route === "GET /inbox") return reply(200, inbox(q.session, q.mark !== "0", q.closed === "1"));
       if (route === "POST /status") return reply(200, setStatus(body));
+      if (url.pathname.startsWith("/simulate")) {
+        if (mode !== "dry-run") throw new HttpError(403, "Fake messages only work in a dry run");
+        if (route === "POST /simulate") return reply(200, await simulateIncoming(body));
+        if (route === "GET /simulate/outbox") return reply(200, { messages: wa.outboxAfter(Number(q.after) || 0) });
+      }
       if (route === "POST /wait") {
         const ac = new AbortController();
         res.on("close", () => ac.abort());
@@ -242,20 +260,40 @@ function portInUse(port) {
 }
 
 async function main() {
-  const { createWhatsApp } = await import("./lib/whatsapp.js");
   const args = process.argv.slice(2);
 
   if (["-h", "--help", "help"].includes(args[0])) {
     console.error(`instinct-bridge: holds the WhatsApp connection for instinct-mcp
 
   instinct-bridge login --number 14155550123   link WhatsApp and save Instinct's number
-  instinct-bridge                              run the bridge (the MCP server starts it for you)`);
+  instinct-bridge                              run the bridge (the MCP server starts it for you)
+  instinct-bridge simulate                     type fake messages into a dry-run bridge
+
+Set INSTINCT_DRY_RUN=1 to run without WhatsApp: messages go to ${files.dryLog}`);
     return;
+  }
+
+  if (args[0] === "simulate") {
+    if (!DRY_RUN) {
+      // The mode is fixed when config.js loads, so start again with it switched on
+      const r = spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...args], {
+        stdio: "inherit",
+        env: { ...process.env, INSTINCT_DRY_RUN: "1" },
+      });
+      process.exit(r.status ?? 1);
+    }
+    const { simulate } = await import("./lib/simulate.js");
+    await simulate();
+    process.exit(0);
   }
 
   ensureHome();
 
   if (args[0] === "login") {
+    if (DRY_RUN) {
+      console.error("INSTINCT_DRY_RUN is on, and a dry run never connects to WhatsApp. Unset it to log in.");
+      process.exit(1);
+    }
     const i = args.indexOf("--number");
     const number = i >= 0 ? String(args[i + 1] || "").replace(/\D/g, "") : "";
     if (number) saveGlobalConfig({ instinctNumber: number });
@@ -267,6 +305,7 @@ async function main() {
       console.error("The bridge is running. Close your AI apps (or stop the bridge) before logging in again.");
       process.exit(1);
     }
+    const { createWhatsApp } = await import("./lib/whatsapp.js");
     const wa = createWhatsApp({ authDir: AUTH_DIR, instinctNumber: instinctNumber(), loginMode: true, log });
     await wa.connect();
     await wa.ready;
@@ -277,14 +316,17 @@ async function main() {
     return;
   }
 
-  if (!instinctNumber()) {
+  if (!DRY_RUN && !instinctNumber()) {
     log('No Instinct number set. Run "instinct-mcp login --number <number>".');
     process.exit(1);
   }
 
   const token = getToken();
   const store = createStore(files.state);
-  const wa = createWhatsApp({ authDir: AUTH_DIR, instinctNumber: instinctNumber(), log });
+  // A dry run never even loads the WhatsApp library
+  const wa = DRY_RUN
+    ? (await import("./lib/dryrun.js")).createDryRun({ logFile: files.dryLog, log })
+    : (await import("./lib/whatsapp.js")).createWhatsApp({ authDir: AUTH_DIR, instinctNumber: instinctNumber(), log });
   const { server } = createBridge({ wa, store, token });
 
   server.on("error", (e) => {
@@ -295,6 +337,7 @@ async function main() {
     throw e;
   });
   server.listen(PORT, "127.0.0.1", async () => {
+    log(`===== ${modeLabel(wa.mode)} =====`);
     log(`Listening on 127.0.0.1:${PORT}`);
     await wa.connect();
   });

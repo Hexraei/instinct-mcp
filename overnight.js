@@ -11,7 +11,7 @@
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { spawn, spawnSync } from "cross-spawn";
-import { files, makeLog, projectConfig, projectDir } from "./lib/config.js";
+import { files, makeLog, modeLabel, projectConfig, projectDir } from "./lib/config.js";
 import { api, openSession } from "./lib/client.js";
 
 const log = makeLog("instinct-overnight");
@@ -152,6 +152,7 @@ async function main() {
   const session = await openSession({ cwd: projectDir(), project: cfg.project, fresh: true });
   const deadline = Date.now() + a.hours * 3_600_000;
 
+  log(`===== ${modeLabel((await api("GET", "/health")).mode)} =====`);
   log(`Session #${session.id} on branch "${branch}" until ${new Date(deadline).toLocaleString()}.`);
   log(`Stop from your phone: send "#${session.id} stop" in WhatsApp's "Message yourself" chat.`);
   log(`Bridge log: ${files.log}`);
