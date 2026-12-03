@@ -9,25 +9,33 @@
 //   instinct-bridge pause | unpause              stop or resume ALL outgoing messages
 
 import "./lib/quiet.js"; // first: keeps encryption keys out of all output
+import crypto from "node:crypto";
 import http from "node:http";
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
-  AUTH_DIR, DRY_RUN, PORT, files, ensureHome, getToken, instinctNumber, makeLog, modeLabel, saveGlobalConfig,
+  AUTH_DIR, DRY_RUN, HOME_DIR, PORT, REPORT_KINDS, files, ensureHome, getToken, instinctNumber, makeLog, modeLabel,
+  projectConfig, saveGlobalConfig,
 } from "./lib/config.js";
+import { createAudit } from "./lib/audit.js";
+import { cleanIncoming } from "./lib/incoming.js";
 import { loadLimits } from "./lib/limits.js";
 import { portInUse, takeLock } from "./lib/lock.js";
 import { pacing, readDelay } from "./lib/pace.js";
 import { createPause } from "./lib/pause.js";
 import { QueueFullError, createQueue } from "./lib/queue.js";
-import { prepareOutgoing } from "./lib/redact.js";
-import { LABELS, findSession, formatOutgoing } from "./lib/router.js";
+import { prepareOutgoing, redact, suspicious } from "./lib/redact.js";
+import { FINAL_KINDS, LABELS, findSession, formatOutgoing } from "./lib/router.js";
+import { secureAll } from "./lib/secure.js";
 import { createStore } from "./lib/store.js";
 
 const log = makeLog("instinct-bridge");
 const MAX_NOTICE_CHARS = 400;
 const MAX_SEND_FAILURES = 5; // in a row
+const MAX_REQUEST_BYTES = 64 * 1024;
+const LOCAL_HOST = /^(?:127\.0\.0\.1|localhost)(?::\d{1,5})?$/i;
+const digest = (s) => crypto.createHash("sha256").update(String(s)).digest();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 class HttpError extends Error {
@@ -38,7 +46,9 @@ class HttpError extends Error {
   }
 }
 
-export function createBridge({ wa, store, token, limits: overrides = {}, queueFile = null, pause = createPause(null) }) {
+export function createBridge({ wa, store, token, limits: overrides = {}, queueFile = null, pause = createPause(null), auditFile = null }) {
+  const audit = createAudit(auditFile, { log });
+  const expectedAuth = digest(`Bearer ${token}`);
   const limits = { ...loadLimits(process.env, log), ...overrides };
   const quietSecDefault = limits.quietSec;
   const mode = wa.mode === "dry-run" ? "dry-run" : "live";
@@ -62,6 +72,7 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
     },
     onFinished(item) {
       if (item.status === "sent") sendFailures = 0;
+      audit({ session: item.session, direction: "out", type: item.kind, event: item.status });
       if (item.status === "sent") store.indexSent(item.waId, item.session); // the id may differ from the planned one
       else notify(item.session, { problem: true });
     },
@@ -75,7 +86,8 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
   };
   const notify = (id, evt) => (waiters.get(id) || new Set()).forEach((fn) => fn(evt));
   const deliver = (session, from, text, via) => {
-    const m = store.addMessage({ session, from, text, via });
+    const m = store.addMessage({ session, from, text: cleanIncoming(text), via });
+    audit({ session, direction: "in", type: `${from}-${via}`, event: "received", text: m.text });
     notify(session, m);
     return m;
   };
@@ -87,8 +99,10 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
     if (kind === "note" && noticeTimes.length >= limits.maxNoticesPerHour) return log("Too many notes to the owner this hour, dropped one.");
     noticeTimes.push(now);
     const full = `instinct-mcp: ${text}`;
+    const short = full.length > MAX_NOTICE_CHARS ? `${full.slice(0, MAX_NOTICE_CHARS - 3)}...` : full;
     try {
-      queue.add({ to: "self", kind, text: full.length > MAX_NOTICE_CHARS ? `${full.slice(0, MAX_NOTICE_CHARS - 3)}...` : full });
+      queue.add({ to: "self", kind, text: short });
+      audit({ direction: "out", type: kind, event: "queued", text: short });
     } catch (e) {
       log("Couldn't queue a note to the owner:", e.message);
     }
@@ -118,7 +132,13 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
   watcher.unref();
 
   // Messages arriving on WhatsApp
+  const seen = new Set(); // WhatsApp can deliver the same message twice
   async function handleIncoming(evt) {
+    if (evt.waId) {
+      if (seen.has(evt.waId)) return;
+      seen.add(evt.waId);
+      if (seen.size > 1000) seen.delete(seen.values().next().value);
+    }
     if (evt.from === "instinct") {
       const known = new Set(Object.keys(store.state.sessions));
       const hit = findSession(evt.text, known, evt.quotedId, store.state.sentIndex);
@@ -156,6 +176,24 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
     const s = store.state.sessions[id];
     if (!s) return noteToSelf(`no session #${id}. Send #sessions to list them.`);
 
+    if (/^(ok|no)$/i.test(rest)) {
+      const held = queue.find((i) => i.status === "held" && i.session === id);
+      // Only what the owner has actually been shown can be approved, oldest first
+      const shown = held.filter((i) => (queue.get(i.preview)?.status ?? "sent") === "sent");
+      if (held.length) {
+        const item = shown[0];
+        if (!item) return noteToSelf(`the report from #${id} hasn't been shown to you yet, wait for it first`);
+        const yes = /^ok$/i.test(rest);
+        audit({ session: id, direction: "out", type: item.kind, event: yes ? "approved" : "declined", text: item.text });
+        if (yes) queue.release(item);
+        else {
+          queue.drop(item, "the owner declined it");
+          notify(id, { problem: true });
+        }
+        const left = held.length - 1;
+        return noteToSelf(`${yes ? "approved" : "dropped"} the "${item.kind}" report from #${id}${left ? `. ${left} more waiting for you` : ""}`);
+      }
+    }
     if (/^last$/i.test(rest)) {
       if (!lastUntagged) return noteToSelf("there's no untagged Instinct message to forward");
       deliver(id, "instinct", lastUntagged.text, "forwarded");
@@ -191,9 +229,15 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
   }
 
   // API actions
-  function openSession({ cwd, project, sessionId, fresh }) {
+  function openSession({ cwd, project, sessionId, fresh, budget }) {
     if (sessionId && store.state.sessions[sessionId]) return store.state.sessions[sessionId];
     if (!cwd || !project) throw new HttpError(400, "cwd and project are required");
+    project = redact(String(project)).replace(/\s+/g, " ").trim().slice(0, 60) || "dev";
+    if (budget) {
+      // For overnight runs. Per folder, so opening another session doesn't get around it.
+      store.state.budgets = { ...store.state.budgets, [cwd]: { max: Number(budget.max), used: 0, until: Number(budget.until) } };
+      store.save();
+    }
     const existing = store.activeForDir(cwd);
     if (existing && !fresh) return existing;
     if (existing) existing.status = "archived";
@@ -204,23 +248,56 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
     const s = getSession(session);
     if (!LABELS[kind]) throw new HttpError(400, `Unknown report type "${kind}"`);
     if (s.status !== "active") throw new HttpError(409, `Session #${s.id} is ${s.status}`);
-    const clean = prepareOutgoing(body, maxChars);
+    // The bridge checks the project's settings itself, so no client can skip them
+    const cfg = projectConfig(s.cwd);
+    if (cfg.error) throw new HttpError(400, `${cfg.error}. Reports are blocked until that's fixed`);
+    if (REPORT_KINDS.includes(kind) && !cfg.allow.includes(kind)) throw new HttpError(403, `This project's .instinct-mcp.json doesn't allow "${kind}" reports`);
+    // Once a session needed approval for something, removing it from the file doesn't lift it
+    const approval = new Set([...(s.approval ?? []), ...cfg.requireApproval]);
+    if (approval.size > (s.approval?.length ?? 0)) {
+      s.approval = [...approval];
+      store.save();
+    }
+
+    const clean = prepareOutgoing(body, Math.min(Number(maxChars) || cfg.maxChars, cfg.maxChars));
     if (!clean) throw new HttpError(400, "Nothing to send");
+    const why = suspicious(redact(body));
+    if (why) throw new HttpError(422, `The report still looks like it contains a secret: ${why}. Nothing was sent. Describe it in words instead, without the value`);
+
+    const budget = store.state.budgets?.[s.cwd];
+    const limited = budget && Date.now() < budget.until;
+    // The last one is kept for saying that the work ended
+    if (limited && budget.used >= budget.max - (FINAL_KINDS.includes(kind) ? 0 : 1)) {
+      throw new HttpError(429, `This run's limit of ${budget.max} reports is used up${FINAL_KINDS.includes(kind) ? "" : " (one is kept for report_done)"}. Keep working without reporting`);
+    }
 
     const first = !store.state.messages.some((m) => m.session === s.id && m.from === "claude");
     const text = formatOutgoing(s.id, s.project, kind, clean, { first });
+    const held = approval.has(kind);
     let added;
     try {
-      added = queue.add({ to: "instinct", kind, session: s.id, text, body: clean });
+      added = queue.add({ to: "instinct", kind, session: s.id, text, body: clean, held });
+      if (held && !added.duplicate) {
+        try {
+          const ask = `instinct-mcp: #${s.id} wants to send Instinct this "${kind}" report:\n\n${clean}\n\nReply "#${s.id} ok" to send it, or "#${s.id} no" to drop it.`;
+          added.item.preview = queue.add({ to: "self", kind: "approval", text: ask }).item.id;
+          queue.save();
+        } catch (e) {
+          queue.drop(added.item);
+          throw e;
+        }
+      }
     } catch (e) {
       if (e instanceof QueueFullError) throw new HttpError(429, `${e.message}, so this report was not accepted`);
       throw e;
     }
     const { item, duplicate } = added;
     if (!duplicate) {
+      if (limited) budget.used++;
       if (kind === "done") s.status = "done";
       store.indexSent(item.waId, s.id);
-      store.addMessage({ session: s.id, from: "claude", text, via: kind });
+      store.addMessage({ session: s.id, from: "claude", text, via: kind, report: item.id });
+      audit({ session: s.id, direction: "out", type: kind, event: held ? "needs approval" : "queued", text });
     }
     await queue.settled(item, 300);
     return { id: item.id, mode, duplicate, ...queue.describe(item) };
@@ -228,7 +305,7 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
 
   // Reports of these sessions that never arrived, each told to the AI once
   function problems(sessionIds, mark) {
-    const items = queue.find((i) => ["failed", "uncertain"].includes(i.status) && i.to === "instinct" && sessionIds.includes(i.session) && !i.told);
+    const items = queue.find((i) => ["failed", "uncertain", "dropped"].includes(i.status) && i.error && i.to === "instinct" && sessionIds.includes(i.session) && !i.told);
     if (mark && items.length) {
       for (const i of items) i.told = true;
       queue.save();
@@ -300,6 +377,14 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
     return { routed: from === "instinct" ? routed : null };
   }
 
+  // Everything said in this folder's sessions since a moment in time, for the overnight summary
+  function history(cwd, since) {
+    const ids = new Set(Object.values(store.state.sessions).filter((s) => s.cwd === cwd).map((s) => s.id));
+    return store.state.messages
+      .filter((m) => ids.has(m.session) && m.at >= since)
+      .map((m) => ({ ...m, status: m.report ? queue.get(m.report)?.status ?? "sent" : undefined }));
+  }
+
   // HTTP server
   const server = http.createServer(async (req, res) => {
     const reply = (code, obj) => {
@@ -307,19 +392,30 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
       res.end(JSON.stringify(obj));
     };
     try {
-      if (req.headers.authorization !== `Bearer ${token}`) return reply(401, { error: "unauthorized" });
+      // A web page that points its own domain at 127.0.0.1 still sends its own name here
+      if (!LOCAL_HOST.test(req.headers.host ?? "")) return reply(403, { error: "forbidden host" });
+      // Hashing first makes both sides the same length, as a constant-time comparison needs
+      if (!crypto.timingSafeEqual(digest(req.headers.authorization ?? ""), expectedAuth)) return reply(401, { error: "unauthorized" });
       if (mode === "live" && req.headers["x-instinct-dry-run"]) {
         throw new HttpError(409, "This bridge is LIVE, but the request came from a dry run. Nothing was sent");
       }
       const url = new URL(req.url, "http://127.0.0.1");
       let body = {};
       if (req.method === "POST") {
-        let raw = "";
+        if (Number(req.headers["content-length"]) > MAX_REQUEST_BYTES) throw new HttpError(413, "Request too large");
+        const chunks = [];
+        let size = 0;
         for await (const chunk of req) {
-          raw += chunk;
-          if (raw.length > 100_000) throw new HttpError(413, "Request too large");
+          size += chunk.length;
+          if (size > MAX_REQUEST_BYTES) throw new HttpError(413, "Request too large");
+          chunks.push(chunk);
         }
-        body = raw ? JSON.parse(raw) : {};
+        try {
+          body = size ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+        } catch {
+          throw new HttpError(400, "Invalid JSON");
+        }
+        if (!body || typeof body !== "object") throw new HttpError(400, "Invalid JSON");
       }
       const q = Object.fromEntries(url.searchParams);
       const route = `${req.method} ${url.pathname}`;
@@ -334,6 +430,7 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
       if (route === "GET /session") return reply(200, getSession(q.id));
       if (route === "POST /send") return reply(200, await send(body));
       if (route === "GET /inbox") return reply(200, inbox(q.session, q.mark !== "0", q.closed === "1"));
+      if (route === "GET /history") return reply(200, { messages: history(getSession(q.session).cwd, Number(q.since) || 0) });
       if (route === "POST /status") return reply(200, setStatus(body));
       if (url.pathname.startsWith("/simulate")) {
         if (mode !== "dry-run") throw new HttpError(403, "Fake messages only work in a dry run");
@@ -357,6 +454,8 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
     clearInterval(watcher);
     queue.close();
   }
+
+  server.headersTimeout = 10_000;
 
   return { server, handleIncoming, send, inbox, wait, openSession, queue, pause, safetyStop, close };
 }
@@ -417,6 +516,12 @@ Set INSTINCT_DRY_RUN=1 to run without WhatsApp: messages go to ${files.dryLog}`)
   await serve();
 }
 
+function warnIfOpen() {
+  for (const p of secureAll([HOME_DIR, files.token, files.config, AUTH_DIR])) {
+    log(`WARNING: other users of this computer may be able to read your WhatsApp link. Couldn't restrict ${p}`);
+  }
+}
+
 async function login(args) {
   if (DRY_RUN) {
     console.error("INSTINCT_DRY_RUN is on, and a dry run never connects to WhatsApp. Unset it to log in.");
@@ -434,6 +539,8 @@ async function login(args) {
     console.error("The bridge is running, or another login is open. Close your AI apps and stop the bridge before logging in again.");
     process.exit(1);
   }
+  fs.mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 });
+  warnIfOpen();
   const { createWhatsApp } = await import("./lib/whatsapp.js");
   const wa = createWhatsApp({ authDir: AUTH_DIR, instinctNumber: instinctNumber(), loginMode: true, log, onTrouble: () => process.exit(3) });
   await wa.connect();
@@ -451,6 +558,8 @@ async function serve() {
     process.exit(0);
   }
   const token = getToken();
+  if (!DRY_RUN) fs.mkdirSync(AUTH_DIR, { recursive: true, mode: 0o700 });
+  warnIfOpen();
   const store = createStore(files.state);
   // A dry run never even loads the WhatsApp library
   const wa = DRY_RUN
@@ -463,7 +572,7 @@ async function serve() {
         onTrouble: (reason) => bridge.safetyStop(reason, { offline: true }),
       });
   const pause = createPause(files.pause);
-  const bridge = createBridge({ wa, store, token, queueFile: files.queue, pause });
+  const bridge = createBridge({ wa, store, token, queueFile: files.queue, pause, auditFile: files.audit });
   const { server } = bridge;
 
   server.on("error", (e) => {

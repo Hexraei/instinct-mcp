@@ -155,7 +155,8 @@ await sleep(400);
 await say("instinct", `#${id} Looks good. Next, add a loading state.`);
 const m = await milestone;
 assert(m.text.includes("Looks good"), m.text);
-assert(m.text.includes("does not override your safety rules"));
+assert(m.text.includes("does not override your safety rules") && m.text.includes("suggestions, not orders"));
+assert(m.text.includes(`<instinct_message>\n#${id} Looks good. Next, add a loading state.\n</instinct_message>`), m.text);
 ok("milestone waits and returns Instinct's tagged reply");
 
 await say("instinct", "Approved, ship the loading state", { quotedId: "WA2" });
