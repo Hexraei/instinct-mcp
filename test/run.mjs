@@ -94,7 +94,7 @@ const wa = {
   sendToSelf: async (t) => (selfSent.push(t), `SELF${selfSent.length}`),
 };
 const store = createStore(path.join(tmp, "state.json"));
-const bridge = createBridge({ wa, store, token: getToken(), limits: { minGapSec: 0, quietSec: 1, maxPerHour: 100 } });
+const bridge = createBridge({ wa, store, token: getToken(), limits: { minGapSec: 0, globalGapSec: 0, quietSec: 1, maxPerHour: 100 } });
 await new Promise((r) => bridge.server.listen(Number(process.env.INSTINCT_BRIDGE_PORT), "127.0.0.1", r));
 const say = async (from, text, extra = {}) => {
   await incoming({ from, text, ...extra });
@@ -135,8 +135,8 @@ assert(id.startsWith("kiyo-ai-"), id);
 ok(`session created (#${id})`);
 
 await call("report_start", { goal: "Add voice playback. Uses ELEVEN_API_KEY=xyz987 from .env", plan: "1. API\n2. UI" });
-assert(sent[0].startsWith(`[DEV #${id}] Starting work (Kiyo AI)`));
-assert(sent[0].includes(`Reply starting with #${id}`));
+assert(sent[0].startsWith(`[DEV #${id}] `) && sent[0].includes("(Kiyo AI)"));
+assert(sent[0].match(new RegExp(`(reply|Reply)[^\\n]*#${id}`)), "the first message explains the tag");
 assert(!sent[0].includes("xyz987"));
 ok("report is tagged, labelled and redacted");
 
@@ -266,7 +266,7 @@ ok("report_done closes the session and the next report opens a new one");
 {
   // The real bridge process, real MCP server and real simulate command, end to end
   const home = path.join(tmp, "dry-home");
-  const env = { ...process.env, INSTINCT_HOME: home, INSTINCT_BRIDGE_PORT: String(Number(process.env.INSTINCT_BRIDGE_PORT) + 1), INSTINCT_QUIET_SECONDS: "1", INSTINCT_MIN_GAP_SECONDS: "0" };
+  const env = { ...process.env, INSTINCT_HOME: home, INSTINCT_BRIDGE_PORT: String(Number(process.env.INSTINCT_BRIDGE_PORT) + 1), INSTINCT_QUIET_SECONDS: "1", INSTINCT_MIN_GAP_SECONDS: "0", INSTINCT_GLOBAL_GAP_SECONDS: "0" };
   delete env.INSTINCT_NUMBER; // dry run needs no setup
   const dryBridge = spawn(process.execPath, [path.join(root, "bridge.js")], { env });
   let bridgeErr = "";
@@ -327,6 +327,6 @@ ok("report_done closes the session and the next report opens a new one");
 
 await client.close();
 bridge.server.close();
-bridge.queue.close();
+bridge.close();
 store.flush();
 finish();

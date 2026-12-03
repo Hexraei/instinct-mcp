@@ -13,7 +13,7 @@ const { createStore } = await import("../lib/store.js");
 const { guardSocket } = await import("../lib/whatsapp.js");
 
 const HOUR = 3_600_000;
-const FAST = { minGapSec: 0, globalGapSec: 0, maxPerHour: 100, maxPerDay: 100, quietSec: 1, retryMs: [20, 20] };
+const FAST = { pacing: false, watchMs: 50, minGapSec: 0, globalGapSec: 0, maxPerHour: 100, maxPerDay: 100, quietSec: 1, retryMs: [20, 20] };
 const makeBridge = (wa, extra = {}) =>
   createBridge({ wa, store: createStore(null), token: "x", ...extra, limits: { ...FAST, ...extra.limits } });
 
@@ -75,7 +75,7 @@ const makeBridge = (wa, extra = {}) =>
   const other = b.openSession({ cwd: "/gap2", project: "Gap2" });
   assert.equal((await b.send({ session: other.id, kind: "start", body: "other" })).status, "sent");
   assert.equal(wa.sent.length, 2);
-  b.queue.close();
+  b.close();
   ok("reports inside the per-session gap are queued, with the time they'll go out");
 }
 {
@@ -88,7 +88,7 @@ const makeBridge = (wa, extra = {}) =>
   assert(Math.abs(r[3].at - Date.now() - HOUR) < 5000 && r[3].why.includes("hourly limit of 3"), JSON.stringify(r[3]));
   assert(Math.abs(r[5].at - Date.now() - 24 * HOUR) < 5000 && r[5].why.includes("daily limit of 5"), JSON.stringify(r[5]));
   assert.equal(wa.sent.length, 3);
-  b.queue.close();
+  b.close();
   ok("hourly and daily caps queue messages instead of dropping them");
 }
 {
@@ -102,7 +102,7 @@ const makeBridge = (wa, extra = {}) =>
   assert.equal((await b.send({ session: s.id, kind: "blocked", body: "urgent" })).status, "sent");
   assert.equal(wa.sent.length, 1);
   assert(wa.sent[0].text.includes("urgent"));
-  b.queue.close();
+  b.close();
   ok("quiet hours hold everything except blocked");
 }
 
@@ -124,7 +124,7 @@ const makeBridge = (wa, extra = {}) =>
   assert.equal(ids.length, 3);
   assert.equal(new Set(ids).size, 1, "a retry must reuse the message id");
   await until(() => b.queue.describe(b.queue.get(r.id)).status === "sent", "sent status");
-  b.queue.close();
+  b.close();
   ok("failed sends are retried with the same message id");
 }
 {
@@ -140,7 +140,7 @@ const makeBridge = (wa, extra = {}) =>
   await sleep(200);
   assert.equal(tries, 3);
   assert.equal(b.inbox(s.id).problems.length, 0, "told once");
-  b.queue.close();
+  b.close();
   ok("after 3 tries it gives up and tells the AI, once");
 }
 {
@@ -162,7 +162,7 @@ const makeBridge = (wa, extra = {}) =>
     else await assert.rejects(p, /already waiting/);
     if (i === 50) break;
   }
-  b.queue.close();
+  b.close();
   ok("messages wait while offline, repeats are merged, and the queue has a maximum size");
 }
 {
@@ -218,7 +218,7 @@ const makeBridge = (wa, extra = {}) =>
   await until(() => wa.sent.length === 5, "all five");
   assert.equal(most, 1);
   assert.deepEqual(wa.sent.map((m) => m.text.match(/n\d/)[0]), ["n1", "n2", "n3", "n4", "n5"]);
-  b.queue.close();
+  b.close();
   ok("messages go out one at a time, in order");
 }
 
@@ -231,7 +231,7 @@ const makeBridge = (wa, extra = {}) =>
   await sleep(400);
   assert.equal(wa.sent.length, 3);
   assert(wa.sent.every((m) => m.to === "self" && m.text.length <= 400));
-  b.queue.close();
+  b.close();
   ok("notes to the owner's own chat are short and limited per hour");
 }
 
@@ -252,7 +252,7 @@ const makeBridge = (wa, extra = {}) =>
   await until(() => wa.sent.length === 3, "everything after unpausing");
   fs.writeFileSync(file, "???");
   assert(createPause(file).get().paused, "an unreadable pause file must mean paused");
-  b.queue.close();
+  b.close();
   ok("#pause stops everything, even urgent reports, until #unpause");
 }
 {

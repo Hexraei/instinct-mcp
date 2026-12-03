@@ -14,6 +14,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { makeLog, modeLabel, projectConfig, projectDir } from "./lib/config.js";
 import { api, ensureBridge, openSession } from "./lib/client.js";
+import { clip } from "./lib/redact.js";
 
 const log = makeLog("instinct-mcp");
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -215,7 +216,8 @@ server.registerTool(
   async ({ summary, tests, changes, question, wait_minutes }) =>
     reportAndWait(
       "milestone",
-      `${summary}\n\nTests: ${tests}\nChanged: ${changes}${question ? `\n\nQuestion: ${question}` : ""}`,
+      // The question comes early and every part has its own limit, so nothing important is cut off
+      `${clip(summary, 450)}${question ? `\n\nQuestion: ${clip(question, 220)}` : ""}\n\nTests: ${clip(tests, 150)}\nChanged: ${clip(changes, 150)}`,
       wait_minutes
     )
 );

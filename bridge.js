@@ -10,7 +10,6 @@
 
 import "./lib/quiet.js"; // first: keeps encryption keys out of all output
 import http from "node:http";
-import net from "node:net";
 import fs from "node:fs";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -18,6 +17,8 @@ import {
   AUTH_DIR, DRY_RUN, PORT, files, ensureHome, getToken, instinctNumber, makeLog, modeLabel, saveGlobalConfig,
 } from "./lib/config.js";
 import { loadLimits } from "./lib/limits.js";
+import { portInUse, takeLock } from "./lib/lock.js";
+import { pacing, readDelay } from "./lib/pace.js";
 import { createPause } from "./lib/pause.js";
 import { QueueFullError, createQueue } from "./lib/queue.js";
 import { prepareOutgoing } from "./lib/redact.js";
@@ -26,6 +27,8 @@ import { createStore } from "./lib/store.js";
 
 const log = makeLog("instinct-bridge");
 const MAX_NOTICE_CHARS = 400;
+const MAX_SEND_FAILURES = 5; // in a row
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 class HttpError extends Error {
   constructor(status, message, retryAfter) {
@@ -41,10 +44,24 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
   const mode = wa.mode === "dry-run" ? "dry-run" : "live";
   const waiters = new Map(); // sessionId -> Set<fn>
   const noticeTimes = [];
+  const human = mode === "live" && limits.pacing !== false;
+  let sendFailures = 0;
+  const stoppedBefore = pause.get().breaker;
   const queue = createQueue({
     file: queueFile, wa, limits, pause, log,
+    // Wait a little and show "typing", like a person would
+    async beforeSend(item, stillAllowed) {
+      if (!human) return;
+      const p = pacing(item.text.length);
+      await sleep(p.pause);
+      if (item.to === "instinct" && stillAllowed()) await wa.typing?.().catch(() => {});
+      await sleep(p.typing);
+    },
+    onAttemptFailed(item, e) {
+      if (++sendFailures >= MAX_SEND_FAILURES) safetyStop(`sending failed ${sendFailures} times in a row (${e.message})`);
+    },
     onFinished(item) {
-      if (item.to !== "instinct") return;
+      if (item.status === "sent") sendFailures = 0;
       if (item.status === "sent") store.indexSent(item.waId, item.session); // the id may differ from the planned one
       else notify(item.session, { problem: true });
     },
@@ -77,13 +94,43 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
     }
   }
 
+  // Something looks wrong: stop everything until the owner has had a look
+  function safetyStop(reason, { offline = false } = {}) {
+    const already = pause.get().breaker;
+    pause.trip(reason, { offline });
+    log(`SAFETY STOP: ${reason}. Nothing is sent until #unpause or "instinct-bridge unpause".`);
+    if (!already) tellOwner(reason);
+  }
+  const tellOwner = (reason) =>
+    noteToSelf(`safety stop, all sending is paused. Reason: ${reason}. Check that WhatsApp on your phone looks normal, then send #unpause to continue.`, "breaker");
+  if (!stoppedBefore && pause.get().breaker) tellOwner(pause.get().breaker.reason); // a damaged queue file
+
+  // Follows changes made with "instinct-bridge unpause" from another process
+  const watcher = setInterval(() => {
+    const { breaker } = pause.get();
+    if (breaker) return;
+    for (const old of queue.find((i) => i.kind === "breaker" && i.status === "queued")) queue.drop(old);
+    if (wa.isStopped?.()) {
+      log("Connecting to WhatsApp again.");
+      wa.connect();
+    }
+  }, limits.watchMs ?? 2000);
+  watcher.unref();
+
   // Messages arriving on WhatsApp
   async function handleIncoming(evt) {
     if (evt.from === "instinct") {
       const known = new Set(Object.keys(store.state.sessions));
       const hit = findSession(evt.text, known, evt.quotedId, store.state.sentIndex);
-      if (hit) deliver(hit.session, "instinct", evt.text, hit.via);
-      else lastUntagged = { text: evt.text, at: Date.now() }; // your normal chat: never stored
+      if (hit) {
+        deliver(hit.session, "instinct", evt.text, hit.via);
+        if (evt.key && wa.markRead) {
+          const t = setTimeout(() => {
+            if (!pause.get().paused) wa.markRead(evt.key).catch((e) => log("Couldn't mark a message as read:", e.message));
+          }, limits.readDelayMs ?? readDelay());
+          t.unref();
+        }
+      } else lastUntagged = { text: evt.text, at: Date.now() }; // your normal chat: never stored
       return hit;
     }
     if (evt.from === "self") return handleOwnerCommand(evt.text.trim());
@@ -136,6 +183,8 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
   function unpause() {
     if (!pause.get().paused) return noteToSelf("sending wasn't paused");
     pause.clear();
+    sendFailures = 0;
+    for (const old of queue.find((i) => i.kind === "breaker" && i.status === "queued")) queue.drop(old);
     log("Unpaused.");
     const { waiting } = queue.stats();
     noteToSelf(`sending again${waiting ? `, ${waiting} waiting` : ""}`);
@@ -158,10 +207,11 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
     const clean = prepareOutgoing(body, maxChars);
     if (!clean) throw new HttpError(400, "Nothing to send");
 
-    const text = formatOutgoing(s.id, s.project, kind, clean);
+    const first = !store.state.messages.some((m) => m.session === s.id && m.from === "claude");
+    const text = formatOutgoing(s.id, s.project, kind, clean, { first });
     let added;
     try {
-      added = queue.add({ to: "instinct", kind, session: s.id, text });
+      added = queue.add({ to: "instinct", kind, session: s.id, text, body: clean });
     } catch (e) {
       if (e instanceof QueueFullError) throw new HttpError(429, `${e.message}, so this report was not accepted`);
       throw e;
@@ -303,15 +353,12 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
     }
   });
 
-  return { server, handleIncoming, send, inbox, wait, openSession, queue, pause };
-}
+  function close() {
+    clearInterval(watcher);
+    queue.close();
+  }
 
-function portInUse(port) {
-  return new Promise((resolve) => {
-    const s = net.connect(port, "127.0.0.1");
-    s.once("connect", () => (s.destroy(), resolve(true)));
-    s.once("error", () => resolve(false));
-  });
+  return { server, handleIncoming, send, inbox, wait, openSession, queue, pause, safetyStop, close };
 }
 
 async function main() {
@@ -382,12 +429,13 @@ async function login(args) {
     console.error("Add Instinct's WhatsApp number: instinct-mcp login --number 14155550123");
     process.exit(1);
   }
-  if (await portInUse(PORT)) {
-    console.error("The bridge is running. Close your AI apps (or stop the bridge) before logging in again.");
+  const lock = (await portInUse(PORT)) ? { ok: false } : await takeLock(files.lock, { role: "login" });
+  if (!lock.ok) {
+    console.error("The bridge is running, or another login is open. Close your AI apps and stop the bridge before logging in again.");
     process.exit(1);
   }
   const { createWhatsApp } = await import("./lib/whatsapp.js");
-  const wa = createWhatsApp({ authDir: AUTH_DIR, instinctNumber: instinctNumber(), loginMode: true, log });
+  const wa = createWhatsApp({ authDir: AUTH_DIR, instinctNumber: instinctNumber(), loginMode: true, log, onTrouble: () => process.exit(3) });
   await wa.connect();
   await wa.ready;
   console.error(`\nLinked. Instinct's number: +${instinctNumber()}\nSession saved in ${AUTH_DIR}\n`);
@@ -397,13 +445,26 @@ async function login(args) {
 }
 
 async function serve() {
+  const lock = await takeLock(files.lock, { role: "bridge", port: PORT });
+  if (!lock.ok) {
+    log(`Another ${lock.holder?.role ?? "bridge"} is already running (process ${lock.holder?.pid ?? "unknown"}${lock.holder?.port ? `, port ${lock.holder.port}` : ""}).`);
+    process.exit(0);
+  }
   const token = getToken();
   const store = createStore(files.state);
   // A dry run never even loads the WhatsApp library
   const wa = DRY_RUN
     ? (await import("./lib/dryrun.js")).createDryRun({ logFile: files.dryLog, log })
-    : (await import("./lib/whatsapp.js")).createWhatsApp({ authDir: AUTH_DIR, instinctNumber: instinctNumber(), log });
-  const { server, queue } = createBridge({ wa, store, token, queueFile: files.queue, pause: createPause(files.pause) });
+    : (await import("./lib/whatsapp.js")).createWhatsApp({
+        authDir: AUTH_DIR,
+        instinctNumber: instinctNumber(),
+        log,
+        maxReconnects: loadLimits().maxReconnects,
+        onTrouble: (reason) => bridge.safetyStop(reason, { offline: true }),
+      });
+  const pause = createPause(files.pause);
+  const bridge = createBridge({ wa, store, token, queueFile: files.queue, pause });
+  const { server } = bridge;
 
   server.on("error", (e) => {
     if (e.code === "EADDRINUSE") {
@@ -415,11 +476,16 @@ async function serve() {
   server.listen(PORT, "127.0.0.1", async () => {
     log(`===== ${modeLabel(wa.mode)} =====`);
     log(`Listening on 127.0.0.1:${PORT}`);
+    const { breaker } = pause.get();
+    if (breaker?.offline) {
+      wa.hold();
+      return log(`Not connecting to WhatsApp, because of an earlier safety stop: ${breaker.reason}. Run "instinct-bridge unpause" when it's sorted out.`);
+    }
     await wa.connect();
   });
 
   const stop = () => {
-    queue.close();
+    bridge.close();
     store.flush();
     process.exit(0);
   };
