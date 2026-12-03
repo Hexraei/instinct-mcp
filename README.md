@@ -1,3 +1,5 @@
+![Instinct connected through MCP to Claude, ChatGPT, Cursor, Antigravity and Codex](https://raw.githubusercontent.com/Hexraei/instinct-mcp/main/docs/banner.png)
+
 # instinct-mcp
 
 [![Tests](https://github.com/Hexraei/instinct-mcp/actions/workflows/test.yml/badge.svg)](https://github.com/Hexraei/instinct-mcp/actions/workflows/test.yml)
