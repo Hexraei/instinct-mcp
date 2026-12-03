@@ -157,6 +157,36 @@ const next = await call("session_info");
 assert(!next.text.includes(`#${id} `));
 ok("report_done closes the session and the next report opens a new one");
 
+// ---- replies that arrive after report_done
+{
+  const newId = next.text.match(/#([a-z0-9-]+)/)[1];
+  await say("instinct", `#${id} Wait, the tests miss a case`);
+  assert((await call("session_info")).text.includes("Unread messages: 1"));
+  const late = await call("check_inbox");
+  assert(late.text.includes("tests miss a case") && late.text.includes(`closed session #${id}`), late.text);
+  assert.equal((await call("check_inbox")).text, "No new messages.");
+  ok("a reply after report_done still reaches check_inbox, once");
+
+  const waitLate = call("wait_for_instinct", { wait_minutes: 1 });
+  await sleep(300);
+  await say("instinct", `#${id} One more late thought`);
+  assert((await waitLate).text.includes("One more late thought"));
+  ok("wait_for_instinct also picks up late replies");
+
+  await say("instinct", `#${id} Old feedback`);
+  const verdict = call("report_milestone", { summary: "New work", tests: "1 passed", changes: "a.ts", wait_minutes: 1 });
+  await sleep(1500);
+  await say("instinct", `#${newId} New verdict`);
+  const v = await verdict;
+  assert(v.text.includes("New verdict") && !v.text.includes("Old feedback"), v.text);
+  assert((await call("check_inbox")).text.includes("Old feedback"));
+  ok("a late reply is never mistaken for a new milestone's verdict");
+
+  await say("instinct", `#${other.id} still private`);
+  assert.equal((await call("check_inbox")).text, "No new messages.");
+  ok("late replies don't leak between projects");
+}
+
 // ---- rate limits
 {
   const b2 = createBridge({ wa, store: createStore(null), token: "x", limits: { minGapSec: 60, maxPerHour: 3 } });

@@ -136,27 +136,35 @@ export function createBridge({ wa, store, token, limits = {} }) {
     return { sent: text };
   }
 
-  function inbox(sessionId, mark = true) {
+  // With includeClosed, also covers this folder's finished sessions, so a reply that
+  // arrives after report_done isn't lost. Off for report waits: an old reply must not
+  // be mistaken for the verdict on a new report.
+  function inboxSources(s, includeClosed) {
+    if (!includeClosed) return [s.id];
+    const closed = Object.values(store.state.sessions).filter((o) => o.id !== s.id && o.cwd === s.cwd && o.status === "done");
+    return [s.id, ...closed.map((o) => o.id)];
+  }
+
+  function inbox(sessionId, mark = true, includeClosed = false) {
     const s = getSession(sessionId);
-    const messages = store.unread(sessionId);
-    if (mark && messages.length) store.markRead(sessionId, messages.at(-1).seq);
+    const messages = inboxSources(s, includeClosed).flatMap((id) => store.unread(id)).sort((a, b) => a.seq - b.seq);
+    if (mark) for (const m of messages) store.markRead(m.session, m.seq);
     return { messages, stopRequested: s.stopRequested, status: s.status };
   }
 
   // Waits until Instinct (or you) replies and then goes quiet, or a stop is requested, or time runs out.
-  function wait({ session, waitSeconds = 120, quietSeconds }, signal) {
+  function wait({ session, waitSeconds = 120, quietSeconds, includeClosed = false }, signal) {
     const s = getSession(session);
+    const sources = inboxSources(s, includeClosed);
     const waitMs = Math.min(Math.max(Number(waitSeconds) || 120, 1), 280) * 1000;
     const quietMs = Math.min(Math.max(Number(quietSeconds) || quietSecDefault, 1), 60) * 1000;
     return new Promise((resolve) => {
       let quietTimer;
-      let set = waiters.get(session);
-      if (!set) waiters.set(session, (set = new Set()));
       const finish = (reason) => {
         clearTimeout(quietTimer);
         clearTimeout(hard);
-        set.delete(onEvent);
-        resolve({ reason, ...inbox(session) });
+        for (const id of sources) waiters.get(id)?.delete(onEvent);
+        resolve({ reason, ...inbox(session, true, includeClosed) });
       };
       const onEvent = (evt) => {
         if (evt.stop) return finish("stop");
@@ -164,10 +172,13 @@ export function createBridge({ wa, store, token, limits = {} }) {
         quietTimer = setTimeout(() => finish("quiet"), quietMs);
       };
       const hard = setTimeout(() => finish("timeout"), waitMs);
-      set.add(onEvent);
+      for (const id of sources) {
+        if (!waiters.has(id)) waiters.set(id, new Set());
+        waiters.get(id).add(onEvent);
+      }
       signal?.addEventListener("abort", () => finish("aborted"));
       if (s.stopRequested) return finish("stop");
-      if (store.unread(session).length) onEvent({});
+      if (sources.some((id) => store.unread(id).length)) onEvent({});
     });
   }
 
@@ -204,7 +215,7 @@ export function createBridge({ wa, store, token, limits = {} }) {
       if (route === "POST /session") return reply(200, openSession(body));
       if (route === "GET /session") return reply(200, getSession(q.id));
       if (route === "POST /send") return reply(200, await send(body));
-      if (route === "GET /inbox") return reply(200, inbox(q.session, q.mark !== "0"));
+      if (route === "GET /inbox") return reply(200, inbox(q.session, q.mark !== "0", q.closed === "1"));
       if (route === "POST /status") return reply(200, setStatus(body));
       if (route === "POST /wait") {
         const ac = new AbortController();
