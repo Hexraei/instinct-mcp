@@ -1,5 +1,6 @@
 // Secrets, untrusted input, approvals, the audit log, the local API and overnight checks.
-// Every "secret" here is made up.
+// Every "secret" here is made up. Some are written in two pieces so that secret scanners
+// don't mistake them for real ones.
 import { fakeWhatsApp, finish, ok, root, sleep, tmp, until } from "./helper.mjs";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";

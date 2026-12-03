@@ -32,7 +32,7 @@ const DEFAULT_BLOCKED = [
   "Bash(rm -rf /:*)", "Bash(rm -rf ~:*)", "Bash(cat .env:*)", "Read(./.env)", "Read(./.env.*)", "Read(~/.ssh/**)",
   "Read(~/.instinct-mcp/**)", "Edit(~/.instinct-mcp/**)",
   // Claude must not unpause, answer its own approvals or loosen the project's settings
-  "Bash(instinct-bridge:*)", "Bash(instinct-mcp:*)", "Bash(npx:* instinct*)", "Edit(./.instinct-mcp.json)",
+  "Bash(instinct-bridge:*)", "Bash(instinct-mcp:*)", "Bash(npx instinct-mcp:*)", "Bash(npx -y instinct-mcp:*)", "Edit(./.instinct-mcp.json)",
 ];
 
 function parseArgs(argv) {

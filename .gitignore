@@ -1,5 +1,21 @@
 node_modules/
-auth/
-.env
+*.tgz
 *.log
+*.log.*
 .DS_Store
+
+# Secrets and local data. None of this belongs in the project folder, but just in case
+.env
+.env.*
+.instinct-mcp/
+auth/
+auth_info*/
+creds.json
+token
+*state.json
+*queue.json
+*queue.json.*
+*pause.json
+*.lock
+summaries/
+.claude/settings.local.json

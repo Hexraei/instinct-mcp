@@ -1,0 +1,43 @@
+name: Bug
+description: Something doesn't work as described
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Remove personal data before posting.** Never include anything from `~/.instinct-mcp/auth`, the `token` file, whole log files, phone numbers or real messages. The auth folder gives full access to your WhatsApp.
+
+        Security problem? Please [report it privately](https://github.com/Hexraei/instinct-mcp/security/advisories/new) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: If possible, with a dry run (INSTINCT_DRY_RUN=1), so WhatsApp isn't involved.
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of "instinct-mcp doctor"
+      description: Replace your username in the paths.
+      render: text
+  - type: input
+    id: app
+    attributes:
+      label: AI app and operating system
+      placeholder: Claude Code on Windows 11
+    validations:
+      required: true
+  - type: checkboxes
+    id: clean
+    attributes:
+      label: Before you post
+      options:
+        - label: I removed logs, phone numbers, real messages and other personal data
+          required: true

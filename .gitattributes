@@ -1,0 +1,2 @@
+# The commands start with "#!/usr/bin/env node", which breaks on macOS and Linux with Windows line endings
+* text=auto eol=lf
