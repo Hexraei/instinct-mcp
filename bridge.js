@@ -7,6 +7,7 @@
 //   instinct-bridge                              run it yourself (optional)
 //   instinct-bridge simulate                     type fake messages into a dry-run bridge
 
+import "./lib/quiet.js"; // first: keeps encryption keys out of all output
 import http from "node:http";
 import net from "node:net";
 import fs from "node:fs";

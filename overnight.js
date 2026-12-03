@@ -8,6 +8,7 @@
 // limits, and stops when the work is done, the time is up, or you send
 // "#<session> stop" in WhatsApp's "Message yourself" chat.
 
+import "./lib/quiet.js"; // first: keeps encryption keys out of all output
 import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { spawn, spawnSync } from "cross-spawn";

@@ -5,6 +5,7 @@
 //   instinct-mcp login --number 14155550123   link WhatsApp once
 //   instinct-mcp                              run as an MCP server (your AI app starts this)
 
+import "./lib/quiet.js"; // first: keeps encryption keys out of all output
 import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

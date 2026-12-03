@@ -39,23 +39,47 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   ok("secrets and home paths are stripped");
 }
 
-// ---- encryption keys stay out of the log
+// ---- encryption keys stay out of all output
 {
-  // libsignal prints whole session objects, private keys included, when it closes a session
-  const code = `
-    await import("./lib/whatsapp.js");
+  // Every way a session object could be printed, in every entry point's module graph.
+  // libsignal itself prints whole sessions, private keys included, when it closes one.
+  const leaks = `
+    const util = await import("node:util");
     const { createRequire } = await import("node:module");
     const SessionRecord = createRequire(process.cwd() + "/index.js")("libsignal/src/session_record.js");
-    const session = { indexInfo: { closed: -1 }, currentRatchet: { privKey: Buffer.from("c0ffee", "hex"), rootKey: "ROOTSECRET" } };
+    const b64 = "Um9vdFNlY3JldFJvb3RTZWNyZXQ=";
+    const session = { indexInfo: { closed: -1 }, currentRatchet: { privKey: Buffer.from("c0ffeec0ffee", "hex"), rootKey: b64, raw: new Uint8Array([201, 202, 203]) } };
     new SessionRecord().closeSession(session);
+    console.error("rootKey", b64);
+    for (const s of [process.stdout, process.stderr]) {
+      s.write(util.inspect(session, { depth: 9 }) + "\\n");
+      s.write(Buffer.from(JSON.stringify(session) + "\\n"));
+    }
     console.error("plain text still prints", 42);
+    setTimeout(() => { throw Object.assign(new Error("boom"), { session }); }, 10);
   `;
-  const r = spawnSync(process.execPath, ["--input-type=module", "-e", code], { cwd: root, encoding: "utf8" });
-  const out = r.stdout + r.stderr;
-  assert.equal(r.status, 0, out);
-  assert(out.includes("Closing session") && out.includes("plain text still prints 42"), out);
-  for (const bad of ["privKey", "c0 ff ee", "ROOTSECRET"]) assert(!out.includes(bad), `log leaked ${bad}`);
-  ok("WhatsApp encryption keys are never printed to the log");
+  const bad = ["c0 ff ee", "wP/uwP/u", "192,255,238", "Um9vdFNl", "201, 202"];
+  for (const entry of ["lib/whatsapp.js", "bridge.js", "lib/quiet.js"]) {
+    for (const dry of ["1", "0"]) {
+      const r = spawnSync(process.execPath, ["--input-type=module", "-e", `await import("./${entry}");${leaks}`], {
+        cwd: root, encoding: "utf8", env: { ...process.env, INSTINCT_DRY_RUN: dry },
+      });
+      const out = r.stdout + r.stderr;
+      assert.equal(r.status, 1, out);
+      for (const good of ["Closing session", "plain text still prints 42", "Error: boom"]) assert(out.includes(good), out);
+      for (const b of bad) assert(!out.includes(b), `${entry} (dry run ${dry}) leaked ${b}:\n${out}`);
+    }
+  }
+  for (const entry of ["index.js", "bridge.js", "overnight.js"]) {
+    const firstImport = fs.readFileSync(path.join(root, entry), "utf8").match(/^import .*$/m)[0];
+    assert(firstImport.includes("./lib/quiet.js"), `${entry} must load the output filter first`);
+  }
+  const { scrub } = await import("../lib/quiet.js");
+  const rpc = JSON.stringify({ result: { text: JSON.stringify({ rootKey: "Um9vdFNlY3JldFJvb3RTZWNyZXQ=", b: Buffer.from("secret") }) } });
+  JSON.parse(JSON.parse(scrub(rpc)).result.text);
+  assert(!scrub(rpc).includes("Um9v"));
+  assert.equal(scrub("npm test: 42 passed, café #kiyo-ai-3b91"), "npm test: 42 passed, café #kiyo-ai-3b91");
+  ok("encryption keys never reach stdout or stderr, in any mode or entry point");
 }
 
 // ---- project allowlist
