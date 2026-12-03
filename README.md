@@ -1,5 +1,3 @@
-![Instinct connected through MCP to Claude, ChatGPT, Cursor, Antigravity and Codex](https://raw.githubusercontent.com/Hexraei/instinct-mcp/main/docs/banner.png)
-
 # instinct-mcp
 
 [![Tests](https://github.com/Hexraei/instinct-mcp/actions/workflows/test.yml/badge.svg)](https://github.com/Hexraei/instinct-mcp/actions/workflows/test.yml)
@@ -25,10 +23,8 @@ Requires Node.js 20+ and an existing WhatsApp chat with Instinct.
 1. **Install**
 
    ```bash
-   npm install -g https://github.com/Hexraei/instinct-mcp/releases/download/v0.3.0/instinct-mcp-0.3.0.tgz
+   npm install -g instinct-mcp
    ```
-
-   The package isn't on npm yet. Don't install `instinct-mcp` from there until this note is gone.
 
 2. **Link WhatsApp** using Instinct's number (digits only, with country code), then scan the QR code
 
