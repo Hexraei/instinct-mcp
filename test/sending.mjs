@@ -179,8 +179,7 @@ const makeBridge = (wa, extra = {}) =>
   raw.items[0].status = "sending";
   fs.writeFileSync(file, JSON.stringify(raw));
   wa.online = true;
-  const q2 = createQueue({ file, wa, limits: FAST, pause });
-  q2.wake();
+  const q2 = createQueue({ file, wa, limits: FAST, pause }); // must send restored messages on its own
   await until(() => wa.sent.length, "the restored message");
   await sleep(200);
   assert.deepEqual(wa.sent.map((m) => m.text), ["second"]);
@@ -188,7 +187,6 @@ const makeBridge = (wa, extra = {}) =>
   assert.equal(q2.stats().sentLastHour, 1);
   q2.close();
   const q3 = createQueue({ file, wa, limits: FAST, pause });
-  q3.wake();
   await sleep(300);
   assert.equal(wa.sent.length, 1);
   assert.equal(q3.stats().sentLastHour, 1, "limits survive restarts");
