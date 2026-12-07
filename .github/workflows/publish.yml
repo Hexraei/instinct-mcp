@@ -1,0 +1,42 @@
+name: Publish to npm
+
+# Runs when a version tag is pushed, for example: git tag v0.3.1 && git push origin v0.3.1
+# Uses npm trusted publishing (OIDC): no npm token or one-time code is stored anywhere.
+# One-time setup on npmjs.com: package instinct-mcp, Settings, Trusted Publisher, GitHub Actions,
+# repository Hexraei/instinct-mcp, workflow filename publish.yml.
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  id-token: write # lets npm verify this run is the trusted workflow
+  contents: read
+
+env:
+  INSTINCT_DRY_RUN: "1" # CI must never reach real WhatsApp
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24" # trusted publishing needs npm 11.5.1+ and Node 22.14+
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false # never use caches in a release build
+      - name: The tag must match package.json
+        run: |
+          v="$(node -p "require('./package.json').version")"
+          if [ "${GITHUB_REF_NAME}" != "v${v}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match package.json version ${v}" >&2
+            exit 1
+          fi
+      - run: npm ci
+      - run: npm test
+      - run: npm publish
