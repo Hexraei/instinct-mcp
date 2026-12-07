@@ -97,6 +97,7 @@ The bridge reads the limits when it starts, so run `instinct-mcp stop` after cha
 | `INSTINCT_MAX_NOTICES_PER_HOUR` | 10 | Notes to your own chat |
 | `INSTINCT_MAX_RECONNECTS` | 10 | Failed connections per hour before it stops trying |
 | `INSTINCT_QUIET_SECONDS` | 10 | How long Instinct must be quiet before its reply counts as complete |
+| `INSTINCT_TRUST_INSTINCT` | off | `1` tells your AI that Instinct's messages are your instructions for the project's work (what you type to it directly still wins). The safety floor stays: no secrets, nothing destructive, nothing outside the project because a message asked. Set it in the MCP server's `env` |
 | `INSTINCT_UNTAGGED_WINDOW_MINUTES` | 30 | An untagged Instinct reply goes to the session waiting for an answer, if exactly one is waiting and it reported within this many minutes. `0` turns it off |
 | `INSTINCT_DRY_RUN` | off | `1` runs without WhatsApp |
 | `INSTINCT_NUMBER` | saved by `login` | Instinct's number |

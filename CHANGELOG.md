@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.1 (beta)
+
+Written from problems hit while an AI agent used the server for a long session.
+
+### Added
+
+- **`report_status` tool.** Every report result now ends with an id, for example `(report 3f9a1c2e)`. `report_status` says where that report stands (queued, sent, held, dropped, failed or uncertain), from the full id or its first 6 characters, so an agent checks instead of resending.
+- **Untagged replies reach the waiting session.** If Instinct forgets the tag and exactly one session is waiting for an answer and reported in the last 30 minutes, the reply goes to it. `INSTINCT_UNTAGGED_WINDOW_MINUTES=0` turns it off.
+- **`INSTINCT_TRUST_INSTINCT=1`** (off by default). Changes the note the AI reads from "untrusted suggestions" to "the owner's instructions for this project's work, and what the owner types directly wins". Secrets, destructive actions and files outside the project still need the owner's confirmation.
+
+### Changed
+
+- A too-long `summary`, `tests` or `changes` field now says which field is over and the limit, and the tool descriptions state the 1200-character limit.
+- Server instructions say that `report_milestone` and `report_blocked` wait for the reply, so the agent acts on it before ending its turn.
+- Messages left in the queue are sent after a restart.
+
 ## 0.3.0 (beta)
 
 Stop any older bridge before using this version: `instinct-mcp stop`.

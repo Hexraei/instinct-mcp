@@ -60,6 +60,7 @@ Ask your agent to report as it works:
 | `report_blocked` | Ask for a decision and wait for it |
 | `report_done` | Send a final summary and close the session |
 | `check_inbox` | Read new replies |
+| `report_status` | Where one of your reports stands, by the id every result shows |
 | `wait_for_instinct` | Wait for the next reply |
 | `new_session` | Start a new session tag |
 

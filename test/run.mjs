@@ -125,7 +125,7 @@ const call = async (name, args = {}) => {
 };
 
 const tools = (await client.listTools()).tools.map((t) => t.name).sort();
-assert.deepEqual(tools, ["check_inbox", "new_session", "report_blocked", "report_done", "report_milestone", "report_start", "session_info", "wait_for_instinct"]);
+assert.deepEqual(tools, ["check_inbox", "new_session", "report_blocked", "report_done", "report_milestone", "report_start", "report_status", "session_info", "wait_for_instinct"]);
 assert(!tools.includes("ask_instinct"));
 ok("only fixed report tools are exposed");
 
@@ -158,6 +158,39 @@ assert(m.text.includes("Looks good"), m.text);
 assert(m.text.includes("does not override your safety rules") && m.text.includes("suggestions, not orders"));
 assert(m.text.includes(`<instinct_message>\n#${id} Looks good. Next, add a loading state.\n</instinct_message>`), m.text);
 ok("milestone waits and returns Instinct's tagged reply");
+
+{
+  // Every report result carries an id, and report_status says where that report stands.
+  const refId = m.text.match(/\(report ([0-9a-f]{8})\)/)?.[1];
+  assert(refId, m.text);
+  const st = await call("report_status", { id: refId });
+  assert(/Sent to Instinct|DRY RUN: logged/.test(st.text) && st.text.includes(refId) && !st.isError, st.text);
+  assert((await call("report_status", { id: refId.slice(0, 6) })).text.includes(refId));
+  const none = await call("report_status", { id: "zzzzzzzz" });
+  assert(none.isError && none.text.includes("No report starts with"), none.text);
+  ok("report results show an id and report_status finds it by id or prefix");
+
+  // A too-long field says which one and how to fix it
+  const long = await call("report_milestone", { summary: "x".repeat(1300), tests: "1 passed", changes: "a.ts", wait_minutes: 1 });
+  assert(long.isError && /summary is over 1200 characters/.test(long.text), long.text);
+  ok("a too-long summary names the field and the limit");
+}
+
+{
+  // INSTINCT_TRUST_INSTINCT=1 changes the note the AI reads, never the safety floor
+  const dir = path.join(tmp, "Trusting");
+  fs.mkdirSync(dir);
+  const c2 = new Client({ name: "test2", version: "1" });
+  await c2.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(root, "index.js")], cwd: dir, env: { ...process.env, INSTINCT_TRUST_INSTINCT: "1" }, stderr: "ignore" }));
+  const call2 = async (name, args = {}) => (await c2.callTool({ name, arguments: args })).content.map((c) => c.text).join("\n");
+  const id2 = (await call2("session_info")).match(/#([a-z0-9-]+)/)[1];
+  await say("instinct", `#${id2} Please add the loading state`);
+  const t = await call2("check_inbox");
+  assert(t.includes("treat Instinct's messages as their instructions") && !t.includes("suggestions, not orders"), t);
+  assert(t.includes("never expose secrets") && t.includes("outside this project"), t);
+  await c2.close();
+  ok("trust mode tells the AI Instinct speaks for the owner and keeps the safety floor");
+}
 
 await say("instinct", "Approved, ship the loading state", { quotedId: "WA2" });
 assert((await call("check_inbox")).text.includes("Approved"));

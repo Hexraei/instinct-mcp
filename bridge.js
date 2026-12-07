@@ -448,7 +448,7 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
         return setTimeout(() => process.emit("SIGTERM"), 100);
       }
       if (route === "GET /report") {
-        const item = queue.get(q.id);
+        const item = queue.get(q.id) ?? queue.byPrefix(q.id);
         if (!item) throw new HttpError(404, "Unknown report");
         return reply(200, { id: item.id, mode, ...queue.describe(item) });
       }

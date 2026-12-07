@@ -45,7 +45,7 @@ async function tryServer(command, args, cwd, what) {
     assert.equal(c.getServerVersion().version, pkg.version);
     assert(c.getInstructions().includes("session_info"));
     const { tools } = await c.listTools();
-    assert.equal(tools.length, 8);
+    assert.equal(tools.length, 9);
     for (const t of tools) {
       assert(t.title && t.description.length > 60, t.name);
       assert.equal(t.annotations.destructiveHint, false, t.name);
@@ -53,7 +53,7 @@ async function tryServer(command, args, cwd, what) {
       for (const [k, p] of Object.entries(t.inputSchema.properties ?? {})) assert(p.description, `${t.name}.${k} needs a description`);
     }
     const hint = (h) => tools.filter((t) => t.annotations[h]).map((t) => t.name).sort();
-    assert.deepEqual(hint("readOnlyHint"), ["check_inbox", "session_info", "wait_for_instinct"]);
+    assert.deepEqual(hint("readOnlyHint"), ["check_inbox", "report_status", "session_info", "wait_for_instinct"]);
     assert(hint("openWorldHint").includes("report_start") && !hint("openWorldHint").includes("session_info"));
 
     const info = await call("session_info");
