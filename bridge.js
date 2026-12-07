@@ -143,7 +143,11 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
     }
     if (evt.from === "instinct") {
       const known = new Set(Object.keys(store.state.sessions));
-      const hit = findSession(evt.text, known, evt.quotedId, store.state.sentIndex);
+      let hit = findSession(evt.text, known, evt.quotedId, store.state.sentIndex);
+      if (!hit) {
+        const waiting = waitingSession();
+        if (waiting) hit = { session: waiting, via: "waiting" };
+      }
       if (hit) {
         deliver(hit.session, "instinct", evt.text, hit.via);
         if (evt.key && wa.markRead) {
@@ -156,6 +160,20 @@ export function createBridge({ wa, store, token, limits: overrides = {}, queueFi
       return hit;
     }
     if (evt.from === "self") return handleOwnerCommand(evt.text.trim());
+  }
+
+  // Instinct often forgets the tag. An untagged reply belongs to a session only when
+  // exactly one active session is waiting for an answer and reported recently.
+  // Otherwise it's the owner's normal chat and stays private.
+  function waitingSession() {
+    const windowMs = limits.untaggedWindowMin * 60_000;
+    if (!windowMs) return null;
+    const now = Date.now();
+    const ids = [...waiters]
+      .filter(([id, fns]) => fns.size && store.state.sessions[id]?.status === "active")
+      .map(([id]) => id)
+      .filter((id) => store.state.messages.some((m) => m.session === id && m.from === "claude" && now - m.at <= windowMs));
+    return ids.length === 1 ? ids[0] : null;
   }
 
   // Commands you type in WhatsApp's "Message yourself" chat

@@ -181,6 +181,22 @@ await until(() => selfSent.at(-1)?.includes(`#${id} (`), "the #sessions answer")
 ok("owner notes and #sessions work from the self chat");
 
 {
+  // Instinct often forgets the tag. While exactly one session that just reported is
+  // waiting for an answer, an untagged reply is for that session.
+  const waiting = call("wait_for_instinct", { wait_minutes: 1 });
+  await sleep(400);
+  await say("instinct", "Forgot the tag, but this answer is for you");
+  const r = await waiting;
+  assert(r.text.includes("Forgot the tag"), r.text);
+  ok("an untagged reply reaches the one session waiting for it");
+
+  await say("instinct", "Just chatting, nobody is waiting");
+  assert.equal((await call("check_inbox")).text, "No new messages.");
+  assert(!JSON.stringify(store.state).includes("Just chatting"));
+  ok("untagged chat is still ignored when no session is waiting");
+}
+
+{
   // Many apps give up on a tool call after 60 seconds. The reply must not vanish with it.
   let progress = 0;
   const gaveUp = client.callTool({ name: "wait_for_instinct", arguments: { wait_minutes: 1 } }, undefined, { timeout: 1200, onprogress: () => progress++ });

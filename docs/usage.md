@@ -10,7 +10,7 @@ overnight run ─────────────────┘    (one, on
 
 - **One bridge** runs in the background and holds the WhatsApp link. All your AI apps share it. It starts by itself.
 - **Each project gets a tag**, like `#my-app-3b91`. Reports start with `[DEV #my-app-3b91]`, and Instinct starts its reply with the same tag, so the answer reaches the right project.
-- **Your normal chat stays private.** Messages without a tag are never stored and never shown to your coding AI.
+- **Your normal chat stays private.** Messages without a tag are never stored and never shown to your coding AI, with one exception: while exactly one session is waiting for an answer and reported in the last 30 minutes, an untagged Instinct reply goes to it, because Instinct often forgets the tag. Set `INSTINCT_UNTAGGED_WINDOW_MINUTES=0` to turn that off.
 - **It can only message two chats**: Instinct and your own "Message yourself" chat. Anything else is refused in the code that sends.
 
 ## Waiting for replies
