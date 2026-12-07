@@ -2,6 +2,7 @@
 
 [![Tests](https://github.com/Hexraei/instinct-mcp/actions/workflows/test.yml/badge.svg)](https://github.com/Hexraei/instinct-mcp/actions/workflows/test.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[Listed on Glama](https://glama.ai/mcp/servers/Hexraei/instinct-mcp): browse the server's tools and quality score.
 
 An MCP server that lets coding agents such as Claude Code, Cursor, Gemini CLI and Codex report to [Instinct](https://instinct.com) over WhatsApp and act on its review.
 
